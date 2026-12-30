@@ -1,0 +1,35 @@
+# Build outputs & binaries
+bin/
+obj/
+src/**/bin/
+src/**/obj/
+*.dll
+*.exe
+*.pdb
+*.old.*
+
+# Downloaded NuGet / compiler toolsets (auto-downloaded by scripts/build.ps1)
+lib/
+
+# Visual Studio & editor files
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vscode/
+
+# Logs & runtime data
+*.log
+WebView2Data/
+
+# Secrets, environment & local settings/session backups
+.env
+.env.*
+*.bak
+settings.local.*
+*session*.bak
+
+# OS metadata
+.DS_Store
+Thumbs.db

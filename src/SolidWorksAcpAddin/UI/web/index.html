@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SolidWorks ACP Agent</title>
+<style>
+/* __ACP_TOKENS_CSS__ */
+</style>
+<style>
+/* __ACP_STYLES_CSS__ */
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="topbar-row">
+      <span id="statusDot" class="status-dot" title="未连接" aria-label="连接状态"></span>
+      <select id="profileSelect" class="profile-select" aria-label="选择 ACP CLI 配置档"></select>
+      <button id="btnConnect" class="primary" type="button">请入 CLI</button>
+      <button id="btnThemeToggle" class="ghost icon-btn" type="button" title="切换颜色模式 (深色 / 浅色 / 跟随系统)" aria-label="切换颜色模式">
+        <span data-icon="moon" data-icon-size="14"></span>
+      </button>
+      <button id="btnSettings" class="ghost icon-btn" type="button" title="配置 CLI、自动连接与外部 MCP" aria-label="打开设置">
+        <span data-icon="settings" data-icon-size="14"></span>
+      </button>
+      <button id="btnLogs" class="ghost" type="button" title="协议与进程日志" aria-label="打开诊断日志">
+        <span data-icon="terminal" data-icon-size="13"></span>
+        <span>日志</span>
+      </button>
+    </div>
+    <div class="meta-bar">
+      <span id="sessionMeta" class="meta-text">未连接外部 ACP CLI 工具</span>
+    </div>
+  </header>
+
+  <!-- SolidWorks Selection Context Bar -->
+  <section class="context-panel" aria-label="SolidWorks 选中上下文">
+    <div class="context-header">
+      <span id="docInfo" class="context-doc">当前文档：未打开文档</span>
+      <div class="context-actions">
+        <label class="chk" title="在 SolidWorks 中点选特征/面时自动同步到此处">
+          <input type="checkbox" id="chkAutoSync" checked /> 自动跟随
+        </label>
+        <button id="btnCaptureSelection" class="context-mini-btn" type="button" aria-label="抓取 SolidWorks 选中项">
+          <span data-icon="target" data-icon-size="12"></span>
+          <span>抓取选中</span>
+        </button>
+        <button id="btnClearSelection" class="ghost context-mini-btn" type="button" aria-label="清空选中上下文">清空</button>
+      </div>
+    </div>
+    <div id="chipList" class="chip-list">
+      <span class="empty-context">在特征树或图形区选中特征/面/边/组件，即可作为上下文提交给 CLI Agent</span>
+    </div>
+    <div id="inspectorBox" class="inspector-box" role="region" aria-label="选中项详情">
+      <div class="inspector-toolbar">
+        <strong id="inspectorTitle" class="inspector-title">选中项详情</strong>
+        <div style="display:flex;gap:6px;">
+          <button id="btnReselectInSw" class="context-mini-btn" type="button">在模型中定位</button>
+          <button id="btnCloseInspector" class="ghost context-mini-btn" type="button">收起</button>
+        </div>
+      </div>
+      <pre id="inspectorJson"></pre>
+    </div>
+  </section>
+
+  <!-- Chat Stage with Right Turn Navigator Rail & Smart Scroll-Lock Button -->
+  <main class="chat-stage">
+    <div id="chatStream" class="chat-stream" role="log" aria-live="polite">
+      <div class="welcome-card">
+        <h3>SolidWorks ACP 侧栏宿主就绪</h3>
+        <ul>
+          <li>顶部选择或自定义外部 <b>ACP CLI 工具</b>（默认内置本机 <b>Antigravity CLI (<code>agy acp</code>)</b>，同时支持 CodeBuddy、Claude Code、Codex、Gemini CLI 等），点击 <b>请入 CLI</b> 建立本地 stdio 会话。</li>
+          <li>在 SolidWorks 中点选任意<b>特征、草图、面、边或装配组件</b>，会自动提取名称、草图/特征尺寸（mm/°）、父子关系与持久引用并附带发送。</li>
+          <li>点击右上角设置按钮可挂载你自己的<b>外部 SolidWorks MCP Server</b>（将在 <code>session/new</code> 时自动注入 CLI Agent）。</li>
+        </ul>
+      </div>
+    </div>
+    <button type="button" id="btnScrollBottom" class="scroll-bottom-btn" aria-label="回到底部">
+      <span data-icon="arrowDown" data-icon-size="13"></span>
+      <span>回到底部</span>
+    </button>
+    <div id="turnRail" class="turn-rail" aria-label="对话轮次定位条"></div>
+    <div id="turnTooltip" class="turn-tooltip" role="tooltip"></div>
+  </main>
+
+  <!-- Bottom Dock -->
+  <div class="bottom-dock" id="bottomDock">
+    <!-- 1. Plus (+) Context & Quick Prompts Popover -->
+    <div id="plusPopover" class="up-popover" role="menu" aria-label="上下文与快捷指令" style="left:9px;width:255px;">
+      <div class="pop-sec-title">模型特征上下文</div>
+      <label class="pop-item" style="cursor:pointer;">
+        <span id="attachSummary">附带当前选中特征 (0 项)</span>
+        <input type="checkbox" id="chkAttachSelection" checked />
+      </label>
+      <button type="button" class="pop-item" id="btnPlusCapture">
+        <span class="pop-item-row"><span data-icon="target" data-icon-size="14"></span><span>立即抓取 SolidWorks 选中项</span></span>
+      </button>
+      <div class="pop-divider"></div>
+      <div class="pop-sec-title">快捷工程指令</div>
+      <button type="button" class="pop-item quick-btn" data-prompt="请分析我当前选中的 SolidWorks 特征结构、关键尺寸参数与父子依赖关系。">解析选中特征与尺寸依赖</button>
+      <button type="button" class="pop-item quick-btn" data-prompt="请结合我选中的特征上下文，修改其尺寸参数并重建模型：">修改选中特征尺寸并重建</button>
+      <button type="button" class="pop-item quick-btn" data-prompt="请对当前模型执行干涉检查或导出二维工程图 DXF/PDF：">干涉检查 / 导出二维图纸</button>
+    </div>
+
+    <!-- 2. Shield Permission Approval & Execution Mode Popover -->
+    <div id="permPopover" class="up-popover" role="menu" aria-label="权限审批与执行模式" style="left:38px;width:268px;">
+      <div class="pop-sec-title">权限审批策略</div>
+      <button type="button" class="pop-item" id="btnPermAutoBypass">
+        <div>
+          <div class="pop-item-row pop-warn-label"><span data-icon="zap" data-icon-size="13"></span><span>完全放开权限 (免审批)</span></div>
+          <span class="pop-item-sub">自动放行所有工具/脚本/终端请求</span>
+        </div>
+        <span id="chkMarkBypass"></span>
+      </button>
+      <button type="button" class="pop-item" id="btnPermManualAsk">
+        <div>
+          <div class="pop-item-row" style="font-weight:600;"><span data-icon="shield" data-icon-size="13"></span><span>按 Agent 模式审批</span></div>
+          <span class="pop-item-sub">敏感操作弹出授权确认卡片</span>
+        </div>
+        <span id="chkMarkManual"></span>
+      </button>
+      <div id="permModesSection" style="display:none;flex-direction:column;gap:3px;">
+        <div class="pop-divider"></div>
+        <div class="pop-sec-title">Agent 执行模式 (Mode)</div>
+        <div id="permModesList" style="display:flex;flex-direction:column;gap:2px;"></div>
+      </div>
+    </div>
+
+    <!-- 3. Model & Thinking Level Switcher Popover -->
+    <div id="modelPopover" class="up-popover" role="menu" aria-label="切换模型与思考深度" style="right:9px;width:255px;max-height:360px;">
+      <div class="pop-sec-title">切换模型 (Model)</div>
+      <div id="modelOptionsList" style="display:flex;flex-direction:column;gap:2px;overflow-y:auto;max-height:245px;"></div>
+      <div id="thoughtLevelSection" style="display:none;flex-direction:column;gap:4px;">
+        <div class="pop-divider"></div>
+        <div class="pop-sec-title">思考推理深度 (Thinking)</div>
+        <div id="thoughtLevelBar" class="thought-seg-bar"></div>
+      </div>
+    </div>
+
+    <!-- 3b. Context Window Usage Popover -->
+    <div id="ctxUsagePopover" class="up-popover" role="dialog" aria-label="上下文窗口使用量" style="right:9px;width:248px;padding:10px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span style="font-size:11.5px;font-weight:600;">上下文窗口使用量</span>
+        <span id="ctxPctBadge" style="font-size:11px;font-weight:700;color:var(--accent);">0%</span>
+      </div>
+      <div class="ctx-bar-bg"><div id="ctxBarFill" class="ctx-bar-fill" style="width:0%;"></div></div>
+      <div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--text-muted);">
+        <span id="ctxTokenSummary">0 / 200k tokens</span>
+        <span id="ctxSourceTag">估算</span>
+      </div>
+      <div class="pop-divider"></div>
+      <div class="ctx-stat-row"><span>已发生对话与工具输出</span><span id="ctxHistTokens">0</span></div>
+      <div class="ctx-stat-row"><span>待提交选中特征与草稿</span><span id="ctxPendingTokens">0</span></div>
+      <div class="pop-divider"></div>
+      <button type="button" id="btnCtxNewChat" class="pop-item" style="justify-content:center;color:var(--accent-text);font-weight:600;padding:5px;">
+        <span data-icon="plus" data-icon-size="13"></span>
+        <span>开启新会话释放上下文</span>
+      </button>
+    </div>
+
+    <!-- 4. Floating Per-Part Conversation Switcher Popover -->
+    <div id="obsHistoryPopover" class="obs-popover" role="dialog" aria-label="历史会话切换器">
+      <div class="obs-search-bar">
+        <input type="text" id="obsSearchInput" placeholder="Search sessions (搜索会话或零件名)..." aria-label="搜索会话" />
+        <button type="button" id="btnObsScopeToggle" class="obs-icon-btn" title="切换范围：仅看当前零件会话 / 查看所有零件会话" aria-label="切换会话范围">
+          <span data-icon="archive" data-icon-size="15"></span>
+        </button>
+      </div>
+      <div class="obs-scroll-area">
+        <div class="obs-section-hdr">
+          <span>PARTS · 零件对话归属</span>
+          <button type="button" id="btnObsPartPlus" class="obs-icon-btn" style="width:20px;height:20px;" title="为所选零件新建专属对话" aria-label="为所选零件新建专属对话">
+            <span data-icon="plus" data-icon-size="14"></span>
+          </button>
+        </div>
+        <div id="obsPartsList" class="obs-parts-wrap"></div>
+        <div class="obs-section-hdr">
+          <span id="obsSessionsHdrLabel">SESSIONS</span>
+          <span id="obsSessionsCountLabel" style="font-weight:400;text-transform:none;"></span>
+        </div>
+        <div id="obsSessionsList"></div>
+      </div>
+    </div>
+
+    <!-- Rounded Composer Box -->
+    <div class="composer-box">
+      <textarea id="promptInput" rows="2" placeholder="输入指令（Enter 发送，Shift+Enter 换行）..." aria-label="输入指令"></textarea>
+      <div class="composer-toolbar">
+        <div class="composer-left">
+          <button type="button" id="btnPlusMenu" class="icon-tool-btn" title="附加选中特征上下文与快捷指令" aria-label="上下文与快捷指令" aria-expanded="false">
+            <span data-icon="plus" data-icon-size="16"></span>
+            <span id="plusAttachDot" class="attach-dot"></span>
+          </button>
+          <button type="button" id="btnPermMenu" class="icon-tool-btn perm-bypass" title="权限审批与 Agent 执行模式" aria-label="权限与执行模式" aria-expanded="false">
+            <span data-icon="shield" data-icon-size="16"></span>
+          </button>
+        </div>
+
+        <div class="composer-right">
+          <button type="button" id="btnModelMenu" class="model-pill-btn" title="切换大模型与推理思考深度" aria-label="切换模型" aria-expanded="false">
+            <span data-icon="cpu" data-icon-size="14"></span>
+            <span id="modelBtnLabel" class="model-pill-label">未连接模型</span>
+            <span data-icon="chevronDown" data-icon-size="12" style="opacity:0.75;"></span>
+          </button>
+
+          <button type="button" id="statusRingWrap" class="status-ring-wrap" title="上下文使用量: 0%" aria-label="查看上下文使用量" aria-expanded="false">
+            <svg class="ctx-ring-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle class="ctx-ring-track" cx="12" cy="12" r="8.5" stroke-width="2.7"/>
+              <circle id="ctxRingArc" class="ctx-ring-arc" cx="12" cy="12" r="8.5" stroke-width="2.7" stroke-linecap="round" stroke-dasharray="53.41" stroke-dashoffset="53.41"/>
+            </svg>
+          </button>
+          <span id="turnStateText" style="display:none;">就绪</span>
+
+          <button type="button" id="btnSend" class="circle-send-btn" title="发送 (Enter)" aria-label="发送消息" disabled>
+            <span data-icon="arrowUp" data-icon-size="15"></span>
+          </button>
+          <button type="button" id="btnCancel" class="circle-stop-btn" title="停止当前生成" aria-label="停止生成">
+            <span data-icon="stop" data-icon-size="11"></span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Obsidian-Style Bottom Session Tab & History Bar -->
+    <div class="obs-bottom-bar">
+      <div id="obsTabStrip" class="obs-tabs" role="tablist" aria-label="当前零件会话标签">
+        <button type="button" id="curConvTitle" class="obs-tab active" role="tab" aria-selected="true" title="右键打开会话标签菜单">New Chat</button>
+      </div>
+      <div class="obs-actions">
+        <button type="button" id="btnObsPartGroup" class="obs-icon-btn" title="新建会话组（将当前零件的多个会话编排为一个组）" aria-label="新建会话组">
+          <span data-icon="newGroup" data-icon-size="15"></span>
+        </button>
+        <button type="button" id="btnNewSession" class="obs-icon-btn" title="为当前零件新建对话 (New Chat)" aria-label="新建对话">
+          <span data-icon="newChat" data-icon-size="15"></span>
+        </button>
+        <button type="button" id="btnObsHistory" class="obs-icon-btn" title="按单零件归属切换历史会话" aria-label="历史会话" aria-expanded="false">
+          <span data-icon="history" data-icon-size="15"></span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Drawer -->
+<div id="settingsDrawer" class="drawer" role="dialog" aria-modal="true" aria-label="ACP 外部 CLI 与 MCP 挂载配置">
+  <div class="drawer-header">
+    <span>ACP 外部 CLI 与 MCP 挂载配置</span>
+    <button id="btnCloseSettings" class="ghost icon-btn" type="button" aria-label="关闭设置">
+      <span data-icon="close" data-icon-size="15"></span>
+    </button>
+  </div>
+  <div class="drawer-body">
+    <div class="field">
+      <label for="cfgProfileSelect">预设 / 配置档</label>
+      <select id="cfgProfileSelect"></select>
+    </div>
+    <div class="field">
+      <label for="cfgName">显示名称</label>
+      <input type="text" id="cfgName" placeholder="例如：Claude Code ACP" />
+    </div>
+    <div class="field">
+      <label for="cfgCommand">CLI 可执行命令 (Command)</label>
+      <input type="text" id="cfgCommand" placeholder="例如：agy 或 codebuddy-acp-server 或完整路径" />
+      <span class="field-hint">支持 PATH 中的 .exe / .cmd / .bat（Antigravity CLI 命令为 agy，参数为 acp；也支持直接填 antigravity 或 agy acp）。</span>
+    </div>
+    <div class="field">
+      <label for="cfgArgs">启动参数 (Arguments)</label>
+      <input type="text" id="cfgArgs" placeholder="例如：-y @zed-industries/claude-code-acp" />
+    </div>
+    <div class="field">
+      <label for="cfgEnv">附加环境变量 (每行 KEY=VALUE，可选)</label>
+      <textarea id="cfgEnv" rows="3" style="font-family:var(--font-mono);" placeholder="OPENAI_API_KEY=sk-...&#10;ANTHROPIC_API_KEY=sk-..."></textarea>
+    </div>
+    <div class="field">
+      <label for="cfgCwd">会话工作目录 (cwd)</label>
+      <div style="display:flex;gap:6px;">
+        <input type="text" id="cfgCwd" style="flex:1;" placeholder="留空则默认使用当前零件所在目录或文档目录" />
+        <button id="btnUseDocDir" type="button">取当前模型目录</button>
+      </div>
+    </div>
+    <div class="field">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <label for="cfgMcpJson">外部 MCP Servers 配置 (JSON)</label>
+        <button id="btnFillMcpTemplate" type="button" class="context-mini-btn">填入外部 SW-MCP 示例</button>
+      </div>
+      <textarea id="cfgMcpJson" rows="7" style="font-family:var(--font-mono);font-size:11.5px;"></textarea>
+      <span class="field-hint">兼容 Claude Desktop / Cursor 的 <code>{ "mcpServers": { ... } }</code> 格式或标准 ACP 数组格式，建立会话时通过 <code>session/new</code> 自动传给 CLI Agent。</span>
+    </div>
+    <div class="field">
+      <label for="cfgThemeMode">界面颜色主题 (Color Theme)</label>
+      <select id="cfgThemeMode">
+        <option value="dark">深色模式 (Dark)</option>
+        <option value="light">浅色模式 (Light)</option>
+        <option value="system">跟随系统颜色 (System)</option>
+      </select>
+    </div>
+    <label class="chk chk-accent">
+      <input type="checkbox" id="cfgAutoConnect" checked />
+      <span data-icon="refresh" data-icon-size="13"></span>
+      <span>启动插件时默认自动连接上次使用的 CLI 工具（并恢复上次会话）</span>
+    </label>
+    <label class="chk chk-success">
+      <input type="checkbox" id="cfgAutoSwitchByPart" checked />
+      <span data-icon="box" data-icon-size="13"></span>
+      <span>切换 SOLIDWORKS 活动零件窗口时，自动切换至该零件归属的对话历史</span>
+    </label>
+    <label class="chk chk-warning">
+      <input type="checkbox" id="cfgAutoApprove" checked />
+      <span data-icon="zap" data-icon-size="13"></span>
+      <span>完全放开权限（自动批准所有工具/终端/MCP 权限审批，并对 agy 自动附加 --dangerously-skip-permissions）</span>
+    </label>
+    <label class="chk">
+      <input type="checkbox" id="cfgAllowFs" checked />
+      <span>允许 CLI Agent 调用宿主侧文件读写与终端能力 (fs/*, terminal/*)</span>
+    </label>
+  </div>
+  <div class="drawer-footer">
+    <button id="btnCancelSettings" type="button">取消</button>
+    <button id="btnSaveSettings" type="button" class="primary">保存配置</button>
+  </div>
+</div>
+
+<!-- Quick Modal (Rename Tab / Create or Edit Session Group) -->
+<div id="quickModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="quickModalTitle">
+  <div class="modal-box">
+    <div id="quickModalTitle" class="modal-title">编辑</div>
+    <input type="text" id="quickModalInput" style="display:none;" aria-label="输入名称" />
+    <div id="quickModalColorRow" class="field" style="display:none;">
+      <label>会话组标签颜色</label>
+      <div id="quickModalSwatches" class="color-swatches"></div>
+    </div>
+    <textarea id="quickModalTextarea" rows="4" style="display:none;" aria-label="输入内容"></textarea>
+    <div style="display:flex;justify-content:flex-end;gap:7px;">
+      <button id="btnQuickModalCancel" type="button">取消</button>
+      <button id="btnQuickModalConfirm" type="button" class="primary">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- Image Lightbox Modal -->
+<div id="imgLightbox" class="img-lightbox" role="dialog" aria-modal="true" aria-label="图片放大预览" aria-hidden="true">
+  <div class="lightbox-toolbar">
+    <div class="lightbox-meta">
+      <span id="lightboxCaption" class="lightbox-caption"></span>
+      <span id="lightboxCounter" class="lightbox-counter"></span>
+    </div>
+    <div class="lightbox-actions">
+      <button type="button" id="btnLightboxZoom" class="lightbox-btn" title="切换适应窗口 / 放大" aria-label="切换缩放">
+        <span data-icon="zoomIn" data-icon-size="14"></span>
+      </button>
+      <button type="button" id="btnLightboxOpenExt" class="lightbox-btn" title="使用系统默认程序打开" aria-label="外部打开">
+        <span data-icon="externalLink" data-icon-size="13"></span>
+        <span>外部打开</span>
+      </button>
+      <button type="button" id="btnLightboxReveal" class="lightbox-btn" title="在资源管理器中显示" aria-label="在文件夹中显示">
+        <span data-icon="folder" data-icon-size="13"></span>
+        <span>在文件夹中显示</span>
+      </button>
+      <button type="button" id="btnLightboxClose" class="lightbox-btn icon-only" title="关闭 (Esc)" aria-label="关闭预览">
+        <span data-icon="close" data-icon-size="15"></span>
+      </button>
+    </div>
+  </div>
+  <div id="lightboxStage" class="lightbox-stage">
+    <button type="button" id="btnLightboxPrev" class="lightbox-nav prev" title="上一张 (←)" aria-label="上一张">
+      <span data-icon="chevronLeft" data-icon-size="20"></span>
+    </button>
+    <div id="lightboxImgWrap" class="lightbox-img-wrap">
+      <img id="lightboxImg" alt="" />
+      <div id="lightboxError" class="lightbox-error" style="display:none;"></div>
+    </div>
+    <button type="button" id="btnLightboxNext" class="lightbox-nav next" title="下一张 (→)" aria-label="下一张">
+      <span data-icon="chevronRight" data-icon-size="20"></span>
+    </button>
+  </div>
+</div>
+
+<div id="toastBanner" class="toast-banner" role="status" aria-live="polite"></div>
+<div id="ctxHoverTooltip" class="ctx-hover-tooltip" role="tooltip"></div>
+<div id="tabContextMenu" class="tab-ctx-menu" role="menu"></div>
+
+<!-- Diagnostics Log Drawer -->
+<div id="logsDrawer" class="drawer" role="dialog" aria-modal="true" aria-label="ACP JSON-RPC 与 STDERR 诊断日志">
+  <div class="drawer-header">
+    <span>ACP JSON-RPC 与 STDERR 诊断日志</span>
+    <div style="display:flex;gap:6px;">
+      <button id="btnClearLogs" type="button" class="context-mini-btn">清空</button>
+      <button id="btnCloseLogs" class="ghost icon-btn" type="button" aria-label="关闭日志">
+        <span data-icon="close" data-icon-size="15"></span>
+      </button>
+    </div>
+  </div>
+  <div class="drawer-body">
+    <div id="logList" class="log-list"></div>
+  </div>
+</div>
+
+<script>
+/* __ACP_ICONS_JS__ */
+</script>
+<script>
+/* __ACP_MARKDOWN_JS__ */
+</script>
+<script>
+/* __ACP_APP_JS__ */
+</script>
+</body>
+</html>
