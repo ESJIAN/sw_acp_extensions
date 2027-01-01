@@ -16,10 +16,12 @@ function Assert-True([bool]$Condition, [string]$Message) {
 
 Write-Host "=== 1. CLI Help Check ===" -ForegroundColor Cyan
 $helpText = (& $SwCli --help | Out-String)
-foreach ($cmd in @("verify", "interference", "clearance", "snapshot", "diff", "preview-grid")) {
+foreach ($cmd in @("verify", "interference", "clearance", "snapshot", "diff", "preview-grid", "save_and_close", "close_inactive_windows")) {
     Assert-True ($helpText -match [regex]::Escape($cmd)) "sw-cli --help missing command: $cmd"
 }
-Write-Host "PASS: All 6 closed-loop commands listed in sw-cli --help" -ForegroundColor Green
+Assert-True ($helpText -match "--visible false") "sw-cli --help missing --visible false option"
+Assert-True ($helpText -match "--close true") "sw-cli --help missing --close true option"
+Write-Host "PASS: All closed-loop & window-hygiene commands listed in sw-cli --help" -ForegroundColor Green
 
 Write-Host "=== 2. Pure-Logic Unit Checks (SolidWorksAcpAddin.dll) ===" -ForegroundColor Cyan
 Add-Type -AssemblyName System.Drawing
@@ -109,6 +111,33 @@ try {
     foreach ($b in $bmps) { if ($b) { $b.Dispose() } }
     if (Test-Path $tmpGrid) { Remove-Item $tmpGrid -Force -ErrorAction SilentlyContinue }
 }
+
+# 2e. Window-Hygiene / GDI Exhaustion Protection Helpers
+$docMod = $asm.GetType("SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule")
+Assert-True ($null -ne $docMod) "DocumentViewAndSelectionModule type not found"
+
+$dEmpty = [SolidWorksAcpAddin.Acp.JsonHelper]::DeserializeObject('{}')
+$dBg = [SolidWorksAcpAddin.Acp.JsonHelper]::DeserializeObject('{"background":true}')
+$dVisFalse = [SolidWorksAcpAddin.Acp.JsonHelper]::DeserializeObject('{"visible":false}')
+$dVisTrue = [SolidWorksAcpAddin.Acp.JsonHelper]::DeserializeObject('{"visible":true}')
+Assert-True ([SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::ShouldOpenVisible($dEmpty) -eq $true) "Default should be visible"
+Assert-True ([SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::ShouldOpenVisible($dBg) -eq $false) "background=true should be hidden"
+Assert-True ([SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::ShouldOpenVisible($dVisFalse) -eq $false) "visible=false should be hidden"
+Assert-True ([SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::ShouldOpenVisible($dVisTrue) -eq $true) "visible=true should be visible"
+
+$dClose = [SolidWorksAcpAddin.Acp.JsonHelper]::DeserializeObject('{"close":true}')
+$dCloseAfter = [SolidWorksAcpAddin.Acp.JsonHelper]::DeserializeObject('{"closeAfterSave":true}')
+$dCloseSnake = [SolidWorksAcpAddin.Acp.JsonHelper]::DeserializeObject('{"close_after_save":true}')
+Assert-True ([SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::ShouldCloseAfterSave($dEmpty, $false) -eq $false) "Default closeAfterSave should be false"
+Assert-True ([SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::ShouldCloseAfterSave($dEmpty, $true) -eq $true) "forceDefault=true should return true"
+Assert-True ([SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::ShouldCloseAfterSave($dClose, $false) -eq $true) "close=true should return true"
+Assert-True ([SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::ShouldCloseAfterSave($dCloseAfter, $false) -eq $true) "closeAfterSave=true should return true"
+Assert-True ([SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::ShouldCloseAfterSave($dCloseSnake, $false) -eq $true) "close_after_save=true should return true"
+
+Assert-True ($null -eq [SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::BuildWindowWarning(6, 6)) "Count <= threshold should not warn"
+$warnMsg = [SolidWorksAcpAddin.SolidWorks.Modules.DocumentViewAndSelectionModule]::BuildWindowWarning(7, 6)
+Assert-True (-not [string]::IsNullOrEmpty($warnMsg) -and $warnMsg -match "sldExitAppResu") "Count > threshold should return GDI warning"
+Write-Host "PASS: Window-hygiene / DocumentVisible / watchdog helpers verified" -ForegroundColor Green
 
 Write-Host "=== 3. Live SolidWorks Pipe Check ===" -ForegroundColor Cyan
 $pipeExists = Test-Path "\\.\pipe\SolidWorksAcpCommandBridge"

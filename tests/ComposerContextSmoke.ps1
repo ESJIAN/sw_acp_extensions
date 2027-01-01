@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $dll = [Reflection.Assembly]::LoadFrom((Resolve-Path "$PSScriptRoot\..\$OutputSubDir\SolidWorksAcpAddin.dll"))
 $client = [SolidWorksAcpAddin.Acp.AcpClientSession]::new()
-if ($dll.GetName().Version.ToString() -ne '1.0.6.0') { throw 'Unexpected add-in version' }
+if ($dll.GetName().Version.ToString() -ne '1.0.7.0') { throw 'Unexpected add-in version' }
 $hint = $client.GetType().GetMethod('ChoiceHint', [Reflection.BindingFlags]'Instance,NonPublic')
 foreach ($sid in 'one', 'two') {
     $first = $hint.Invoke($client, @($sid)).Trim().Split([char]10)
@@ -71,7 +71,7 @@ $reader = [IO.StreamReader]::new($dll.GetManifestResourceStream('SolidWorksAcpAd
 try {
     $sidebar = $reader.ReadToEnd()
     if ($sidebar -match '__ACP_[A-Z_]+__') { throw 'Unresolved embedded placeholder' }
-    if ($sidebar -notmatch 'composerImages' -or $sidebar -notmatch 'composer-img-card' -or $sidebar -notmatch 'v1\.0\.6\.0') { throw 'Image composer or version missing' }
+    if ($sidebar -notmatch 'composerImages' -or $sidebar -notmatch 'composer-img-card' -or $sidebar -notmatch 'v1\.0\.7\.0') { throw 'Image composer or version missing' }
     if ($sidebar -notmatch 'window.AcpChoices' -or $sidebar -notmatch 'choice-card') { throw 'Choices missing' }
     if ($sidebar -notmatch 'promptQueueBar' -or $sidebar -notmatch 'btnBusySendMode' -or $sidebar -notmatch 'cfgBusySendMode') {
         throw 'Busy send mode or queue UI missing from embedded sidebar'

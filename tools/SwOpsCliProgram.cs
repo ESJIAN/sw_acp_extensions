@@ -9,8 +9,8 @@ using SolidWorks.Interop.sldworks;
 using SolidWorksAcpAddin.Acp;
 using SolidWorksAcpAddin.SolidWorks;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.7.0")]
 
 namespace SolidWorksAcpCli
 {
@@ -272,10 +272,12 @@ namespace SolidWorksAcpCli
 [1] 文档生命周期、选择集与视图显示
   status                     检查连接与当前活动文档
   doc_list                   列出所有已打开文档窗口
-  doc_new                    新建原生文档 (--type part|assembly|drawing --savePath <path>)
-  doc_open                   打开 SLDPRT/SLDASM/SLDDRW 或导入 STEP/IGS (--path <file>)
+  doc_new                    新建原生文档 (--type part|assembly|drawing --savePath <path> --visible false --close true)
+  doc_open                   打开 SLDPRT/SLDASM/SLDDRW 或导入 STEP/IGS (--path <file> --visible false)
   doc_activate / doc_close   切换激活或关闭指定文档 (--title <name>)
-  doc_save                   保存当前文档或另存为 (--saveAsPath <file>)
+  doc_save                   保存当前文档或另存为 (--saveAsPath <file> --close true)
+  save_and_close             保存当前文档并立即关闭其 MDI 子窗口 (--saveAsPath <file>)
+  close_inactive_windows     关闭所有非活动 MDI 子窗口释放 GDI 句柄 (--saveDirty false --keepActive true)
   doc_info                   读取配置列表与特征树 (--includeDimensions true)
   select_entity              按名称/类型/坐标/持久引用选中实体 (--name <n> --type PLANE|SKETCH|BODYFEATURE|FACE|EDGE|COMPONENT --append true --mark 0)
   clear_selection            清空选择集
@@ -284,7 +286,7 @@ namespace SolidWorksAcpCli
   display_style              切换显示样式 (--style shaded_with_edges|shaded|hidden_removed|hidden_greyed|wireframe)
   capture_screenshot         导出高清视口截图 PNG (--view iso --outputPath <png>)
   rebuild_save               强制重建并可选保存 (--save true)
-  run_sw_command / run_macro 执行原生 swCommands_e 命令 (--commandId <id>) 或 .swp 宏 (--path <swp>)
+  run_sw_command / run_macro 执行原生 swCommands_e 命令 (--commandId <id>) 或 .swp 宏 (--path <swp> --keepChildWindows false)
   run_macro_checked          文本宏副本 GBK/CRLF (--path <swb> --module <name> --procedure <entry> --logPath <file> [--timeoutMs 30000] [--encoding utf8|gbk])
 
 [2] 2D/3D 草图绘制与几何约束 (单位: mm / deg)

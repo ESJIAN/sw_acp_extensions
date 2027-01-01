@@ -206,7 +206,7 @@ namespace SolidWorksAcpAddin.Acp
                     {
                         ["name"] = "solidworks-acp-addin",
                         ["title"] = "SolidWorks ACP Sidebar",
-                        ["version"] = "1.0.6.0"
+                        ["version"] = "1.0.7.0"
                     },
                     ["clientCapabilities"] = new Dictionary<string, object>
                     {

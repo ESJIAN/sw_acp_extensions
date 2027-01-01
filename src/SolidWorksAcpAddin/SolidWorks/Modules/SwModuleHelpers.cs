@@ -71,6 +71,70 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
         }
 
         /// <summary>
+        /// Guarantees that interactive SOLIDWORKS File -> New / Open dialogs remain visible
+        /// after any temporary background DocumentVisible(false, ...) call or macro execution.
+        /// </summary>
+        public static void RestoreDocumentVisibility(ISldWorks swApp)
+        {
+            if (swApp == null) return;
+            try { swApp.DocumentVisible(true, (int)swDocumentTypes_e.swDocPART); } catch { }
+            try { swApp.DocumentVisible(true, (int)swDocumentTypes_e.swDocASSEMBLY); } catch { }
+            try { swApp.DocumentVisible(true, (int)swDocumentTypes_e.swDocDRAWING); } catch { }
+        }
+
+        public static bool GetBoolAny(IDictionary<string, object> dict, bool defaultValue, params string[] keys)
+        {
+            if (dict == null || keys == null) return defaultValue;
+            foreach (string k in keys)
+            {
+                if (dict.ContainsKey(k))
+                {
+                    return JsonHelper.GetBool(dict, k, defaultValue);
+                }
+            }
+            return defaultValue;
+        }
+
+        public static List<IModelDoc2> GetOpenDocumentsSafe(ISldWorks swApp)
+        {
+            var docs = new List<IModelDoc2>();
+            if (swApp == null) return docs;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (Safe(() => swApp.GetDocuments() as object[], null) is object[] arr)
+            {
+                foreach (object o in arr)
+                {
+                    if (o is IModelDoc2 d)
+                    {
+                        string key = Safe(() => d.GetPathName(), "");
+                        if (string.IsNullOrEmpty(key)) key = Safe(() => d.GetTitle(), "");
+                        if (string.IsNullOrEmpty(key) || seen.Add(key))
+                        {
+                            docs.Add(d);
+                        }
+                    }
+                }
+            }
+            return docs;
+        }
+
+        public static int GetOpenModelWindowCount(ISldWorks swApp)
+        {
+            if (swApp == null) return 0;
+            try
+            {
+                var frame = swApp.Frame() as IFrame;
+                if (frame?.ModelWindows is object[] wins)
+                {
+                    return wins.Length;
+                }
+            }
+            catch { }
+            return GetOpenDocumentsSafe(swApp).Count;
+        }
+
+        /// <summary>
         /// Language-agnostic plane selector: supports "front"/"top"/"right", Chinese ("前视基准面"/"上视基准面"/"右视基准面"),
         /// English ("Front Plane"/"Top Plane"/"Right Plane"), exact feature name, or "selected" (already selected planar face/plane).
         /// </summary>

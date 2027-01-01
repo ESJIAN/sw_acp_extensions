@@ -10,57 +10,118 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
     /// <summary>
     /// Encapsulates native SolidWorks Document Lifecycle, Window switching, Entity Selection,
     /// Display Styles (Shaded/Wireframe/HiddenLines), and native Command execution.
+    /// Includes MDI child-window / GDI exhaustion protection (`visible: false`, `closeAfterSave`, `close_inactive_windows`).
     /// </summary>
-    internal static class DocumentViewAndSelectionModule
+    public static class DocumentViewAndSelectionModule
     {
+        public const int WindowWarningThreshold = 6;
+
+        public static bool ShouldOpenVisible(IDictionary<string, object> args)
+        {
+            if (args == null) return true;
+            if (SwModuleHelpers.GetBoolAny(args, false, "background", "headless")) return false;
+            return SwModuleHelpers.GetBoolAny(args, true, "visible");
+        }
+
+        public static bool ShouldCloseAfterSave(IDictionary<string, object> args, bool forceDefault = false)
+        {
+            if (args == null) return forceDefault;
+            return SwModuleHelpers.GetBoolAny(args, forceDefault, "close", "closeAfterSave", "close_after_save");
+        }
+
+        public static string BuildWindowWarning(int openWindowCount, int threshold = WindowWarningThreshold)
+        {
+            if (openWindowCount <= threshold) return null;
+            return $"当前已打开 {openWindowCount} 个 MDI 模型子窗口（超过建议阈值 {threshold}），继续批量新建/打开零件可能耗尽 GDI/OpenGL 句柄并导致卡顿或 sldExitAppResu.dll 崩溃；请使用 `save --close true`、`close_inactive_windows` 或 `--visible false`。";
+        }
+
+        public static List<string> AutoCleanupExcessPartWindows(ISldWorks swApp, string keepTitle, int threshold = WindowWarningThreshold, ICollection<string> restrictToTitles = null)
+        {
+            var closed = new List<string>();
+            if (swApp == null) return closed;
+            int count = SwModuleHelpers.GetOpenModelWindowCount(swApp);
+            if (restrictToTitles == null && count <= threshold) return closed;
+
+            var allowedSet = restrictToTitles != null
+                ? new HashSet<string>(restrictToTitles, StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            foreach (var d in SwModuleHelpers.GetOpenDocumentsSafe(swApp))
+            {
+                string title = SwModuleHelpers.Safe(() => d.GetTitle(), "");
+                if (string.IsNullOrWhiteSpace(title)) continue;
+                if (!string.IsNullOrWhiteSpace(keepTitle) && string.Equals(title, keepTitle, StringComparison.OrdinalIgnoreCase)) continue;
+                if (allowedSet != null && !allowedSet.Contains(title)) continue;
+
+                // Only auto-close clean, already-saved background Part windows to avoid ever losing unsaved work.
+                if (SwModuleHelpers.Safe(() => d.GetType(), 0) != (int)swDocumentTypes_e.swDocPART) continue;
+                string path = SwModuleHelpers.Safe(() => d.GetPathName(), "");
+                if (string.IsNullOrWhiteSpace(path)) continue;
+                if (SwModuleHelpers.Safe(() => d.GetSaveFlag(), false)) continue;
+
+                try
+                {
+                    swApp.CloseDoc(title);
+                    closed.Add(title);
+                }
+                catch { }
+            }
+            return closed;
+        }
+
         public static Dictionary<string, object> DocList(ISldWorks swApp)
         {
             var list = new List<Dictionary<string, object>>();
             var active = swApp.ActiveDoc as IModelDoc2;
             string activeTitle = SwModuleHelpers.Safe(() => active?.GetTitle(), "");
 
-            if (swApp.GetDocuments() is object[] docs)
+            foreach (var d in SwModuleHelpers.GetOpenDocumentsSafe(swApp))
             {
-                foreach (object dObj in docs)
+                string title = SwModuleHelpers.Safe(() => d.GetTitle(), "");
+                list.Add(new Dictionary<string, object>
                 {
-                    if (dObj is IModelDoc2 d)
-                    {
-                        string title = SwModuleHelpers.Safe(() => d.GetTitle(), "");
-                        list.Add(new Dictionary<string, object>
-                        {
-                            ["title"] = title,
-                            ["path"] = SwModuleHelpers.Safe(() => d.GetPathName(), ""),
-                            ["docType"] = SwModuleHelpers.DocTypeName(d.GetType()),
-                            ["isActive"] = string.Equals(title, activeTitle, StringComparison.OrdinalIgnoreCase)
-                        });
-                    }
-                }
+                    ["title"] = title,
+                    ["path"] = SwModuleHelpers.Safe(() => d.GetPathName(), ""),
+                    ["docType"] = SwModuleHelpers.DocTypeName(d.GetType()),
+                    ["isDirty"] = SwModuleHelpers.Safe(() => d.GetSaveFlag(), false),
+                    ["isActive"] = string.Equals(title, activeTitle, StringComparison.OrdinalIgnoreCase)
+                });
             }
 
-            return SwModuleHelpers.Ok("doc_list", $"当前共打开 {list.Count} 个文档", new Dictionary<string, object>
+            int windowCount = SwModuleHelpers.GetOpenModelWindowCount(swApp);
+            var data = new Dictionary<string, object>
             {
                 ["activeDocument"] = activeTitle,
+                ["openWindowCount"] = windowCount,
                 ["documents"] = list
-            });
+            };
+            string warn = BuildWindowWarning(windowCount);
+            if (!string.IsNullOrEmpty(warn)) data["windowWarning"] = warn;
+
+            return SwModuleHelpers.Ok("doc_list", $"当前共打开 {list.Count} 个文档（MDI 子窗口 {windowCount}）", data);
         }
 
         public static Dictionary<string, object> DocNew(ISldWorks swApp, Dictionary<string, object> args)
         {
             string kind = (JsonHelper.GetString(args, "type", "part") ?? "part").Trim().ToLowerInvariant();
             string tpl;
+            int docTypeInt;
             int paperSize = (int)swDwgPaperSizes_e.swDwgPaperA3size;
 
             switch (kind)
             {
                 case "assembly":
                 case "asm":
+                    docTypeInt = (int)swDocumentTypes_e.swDocASSEMBLY;
                     tpl = SwModuleHelpers.ResolveDefaultTemplate(swApp, swUserPreferenceStringValue_e.swDefaultTemplateAssembly, "asmdot");
                     break;
                 case "drawing":
                 case "drw":
+                    docTypeInt = (int)swDocumentTypes_e.swDocDRAWING;
                     tpl = SwModuleHelpers.ResolveDefaultTemplate(swApp, swUserPreferenceStringValue_e.swDefaultTemplateDrawing, "drwdot");
                     break;
                 default:
+                    docTypeInt = (int)swDocumentTypes_e.swDocPART;
                     tpl = SwModuleHelpers.ResolveDefaultTemplate(swApp, swUserPreferenceStringValue_e.swDefaultTemplatePart, "prtdot");
                     break;
             }
@@ -70,24 +131,63 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
                 throw new InvalidOperationException($"未能找到 `{kind}` 默认模板文件: `{tpl}`。请在 SOLIDWORKS 系统选项 -> 默认模板 中检查。");
             }
 
-            var doc = swApp.NewDocument(tpl, paperSize, 0.42, 0.297) as IModelDoc2;
+            bool runVisible = ShouldOpenVisible(args);
+            bool autoCleanup = SwModuleHelpers.GetBoolAny(args, true, "autoCleanupWindows", "auto_cleanup_windows");
+            IModelDoc2 doc;
+            if (!runVisible)
+            {
+                try
+                {
+                    swApp.DocumentVisible(false, docTypeInt);
+                    doc = swApp.NewDocument(tpl, paperSize, 0.42, 0.297) as IModelDoc2;
+                }
+                finally
+                {
+                    SwModuleHelpers.RestoreDocumentVisibility(swApp);
+                }
+            }
+            else
+            {
+                doc = swApp.NewDocument(tpl, paperSize, 0.42, 0.297) as IModelDoc2;
+            }
+
             if (doc == null) throw new InvalidOperationException($"新建 `{kind}` 文档失败。");
 
-            string savePath = JsonHelper.GetString(args, "savePath", null);
+            string title = doc.GetTitle();
+            string savePath = JsonHelper.GetString(args, "savePath", null) ?? JsonHelper.GetString(args, "save_path", null);
+            bool closedAfterSave = false;
             if (!string.IsNullOrWhiteSpace(savePath))
             {
                 string dir = Path.GetDirectoryName(savePath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 int e = 0, w = 0;
-                doc.Extension.SaveAs3(savePath, (int)swSaveAsVersion_e.swSaveAsCurrentVersion, (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, null, ref e, ref w);
+                doc.Extension.SaveAs3(Path.GetFullPath(savePath), (int)swSaveAsVersion_e.swSaveAsCurrentVersion, (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, null, ref e, ref w);
+                if (ShouldCloseAfterSave(args, false))
+                {
+                    swApp.CloseDoc(title);
+                    closedAfterSave = true;
+                }
             }
 
-            return SwModuleHelpers.Ok("doc_new", $"已新建文档 `{doc.GetTitle()}`", new Dictionary<string, object>
+            var autoClosed = autoCleanup
+                ? AutoCleanupExcessPartWindows(swApp, closedAfterSave ? "" : title, WindowWarningThreshold)
+                : new List<string>();
+            int windowCount = SwModuleHelpers.GetOpenModelWindowCount(swApp);
+
+            var data = new Dictionary<string, object>
             {
-                ["title"] = doc.GetTitle(),
-                ["path"] = doc.GetPathName() ?? "",
-                ["docType"] = SwModuleHelpers.DocTypeName(doc.GetType())
-            });
+                ["title"] = title,
+                ["path"] = closedAfterSave ? (savePath ?? "") : (doc.GetPathName() ?? ""),
+                ["docType"] = SwModuleHelpers.DocTypeName(docTypeInt),
+                ["visible"] = runVisible,
+                ["closed"] = closedAfterSave,
+                ["openWindowCount"] = windowCount
+            };
+            if (autoClosed.Count > 0) data["autoClosedWindows"] = autoClosed;
+            string warn = BuildWindowWarning(windowCount);
+            if (!string.IsNullOrEmpty(warn)) data["windowWarning"] = warn;
+
+            return SwModuleHelpers.Ok("doc_new", $"已新建文档 `{title}`" + (runVisible ? "" : "（后台无窗口模式）") + (closedAfterSave ? " 并已保存关闭" : ""), data);
         }
 
         public static Dictionary<string, object> DocOpen(ISldWorks swApp, Dictionary<string, object> args)
@@ -98,6 +198,8 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
                 throw new InvalidOperationException($"目标文件不存在: {path}");
             }
 
+            bool runVisible = ShouldOpenVisible(args);
+            bool autoCleanup = SwModuleHelpers.GetBoolAny(args, true, "autoCleanupWindows", "auto_cleanup_windows");
             string ext = Path.GetExtension(path).ToLowerInvariant();
             int docType;
             if (ext == ".sldasm") docType = (int)swDocumentTypes_e.swDocASSEMBLY;
@@ -109,12 +211,17 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
                 int importErr = 0;
                 var imported = swApp.LoadFile4(path, "r", null, ref importErr) as IModelDoc2;
                 if (imported == null) throw new InvalidOperationException($"导入外部 CAD 文件失败 (err={importErr}): {path}");
-                return SwModuleHelpers.Ok("doc_open", $"已导入并打开 `{imported.GetTitle()}`", new Dictionary<string, object>
+                int impWinCount = SwModuleHelpers.GetOpenModelWindowCount(swApp);
+                var impData = new Dictionary<string, object>
                 {
                     ["title"] = imported.GetTitle(),
                     ["path"] = imported.GetPathName() ?? path,
-                    ["docType"] = SwModuleHelpers.DocTypeName(imported.GetType())
-                });
+                    ["docType"] = SwModuleHelpers.DocTypeName(imported.GetType()),
+                    ["openWindowCount"] = impWinCount
+                };
+                string impWarn = BuildWindowWarning(impWinCount);
+                if (!string.IsNullOrEmpty(impWarn)) impData["windowWarning"] = impWarn;
+                return SwModuleHelpers.Ok("doc_open", $"已导入并打开 `{imported.GetTitle()}`", impData);
             }
 
             int opts = (int)swOpenDocOptions_e.swOpenDocOptions_Silent;
@@ -122,21 +229,54 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
             string config = JsonHelper.GetString(args, "configuration", "");
 
             int errors = 0, warnings = 0;
-            var doc = swApp.OpenDoc6(Path.GetFullPath(path), docType, opts, config ?? "", ref errors, ref warnings);
+            IModelDoc2 doc;
+            if (!runVisible)
+            {
+                try
+                {
+                    swApp.DocumentVisible(false, docType);
+                    doc = swApp.OpenDoc6(Path.GetFullPath(path), docType, opts, config ?? "", ref errors, ref warnings);
+                }
+                finally
+                {
+                    SwModuleHelpers.RestoreDocumentVisibility(swApp);
+                }
+            }
+            else
+            {
+                doc = swApp.OpenDoc6(Path.GetFullPath(path), docType, opts, config ?? "", ref errors, ref warnings);
+            }
+
             if (doc == null)
             {
                 throw new InvalidOperationException($"打开文档失败 (errors={errors}, warnings={warnings}): {path}");
             }
 
-            int actErr = 0;
-            swApp.ActivateDoc3(doc.GetTitle(), true, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref actErr);
-
-            return SwModuleHelpers.Ok("doc_open", $"已打开文档 `{doc.GetTitle()}`", new Dictionary<string, object>
+            string title = doc.GetTitle();
+            if (runVisible)
             {
-                ["title"] = doc.GetTitle(),
+                int actErr = 0;
+                swApp.ActivateDoc3(title, true, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref actErr);
+            }
+
+            var autoClosed = autoCleanup
+                ? AutoCleanupExcessPartWindows(swApp, title, WindowWarningThreshold)
+                : new List<string>();
+            int windowCount = SwModuleHelpers.GetOpenModelWindowCount(swApp);
+
+            var data = new Dictionary<string, object>
+            {
+                ["title"] = title,
                 ["path"] = doc.GetPathName(),
-                ["docType"] = SwModuleHelpers.DocTypeName(doc.GetType())
-            });
+                ["docType"] = SwModuleHelpers.DocTypeName(doc.GetType()),
+                ["visible"] = runVisible,
+                ["openWindowCount"] = windowCount
+            };
+            if (autoClosed.Count > 0) data["autoClosedWindows"] = autoClosed;
+            string warn = BuildWindowWarning(windowCount);
+            if (!string.IsNullOrEmpty(warn)) data["windowWarning"] = warn;
+
+            return SwModuleHelpers.Ok("doc_open", $"已打开文档 `{title}`" + (runVisible ? "" : "（后台无窗口模式）"), data);
         }
 
         public static Dictionary<string, object> DocActivateOrClose(ISldWorks swApp, string mode, Dictionary<string, object> args)
@@ -155,7 +295,11 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
             if (mode == "close")
             {
                 swApp.CloseDoc(name);
-                return SwModuleHelpers.Ok("doc_close", $"已关闭文档 `{name}`", new Dictionary<string, object> { ["closed"] = name });
+                return SwModuleHelpers.Ok("doc_close", $"已关闭文档 `{name}`", new Dictionary<string, object>
+                {
+                    ["closed"] = name,
+                    ["openWindowCount"] = SwModuleHelpers.GetOpenModelWindowCount(swApp)
+                });
             }
 
             int err = 0;
@@ -166,8 +310,16 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
 
         public static Dictionary<string, object> DocSave(IModelDoc2 doc, Dictionary<string, object> args)
         {
+            return DocSave(null, doc, args, false);
+        }
+
+        public static Dictionary<string, object> DocSave(ISldWorks swApp, IModelDoc2 doc, Dictionary<string, object> args, bool forceCloseDefault = false)
+        {
             string saveAsPath = JsonHelper.GetString(args, "saveAsPath", null) ?? JsonHelper.GetString(args, "path", null);
+            string docTitle = SwModuleHelpers.Safe(() => doc.GetTitle(), "");
+            bool closeAfterSave = ShouldCloseAfterSave(args, forceCloseDefault);
             int e = 0, w = 0;
+            string savedPath;
 
             if (!string.IsNullOrWhiteSpace(saveAsPath))
             {
@@ -177,17 +329,126 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
                 int opts = (int)swSaveAsOptions_e.swSaveAsOptions_Silent | (copy ? (int)swSaveAsOptions_e.swSaveAsOptions_Copy : 0);
                 bool ok = doc.Extension.SaveAs3(Path.GetFullPath(saveAsPath), (int)swSaveAsVersion_e.swSaveAsCurrentVersion, opts, null, null, ref e, ref w);
                 if (!ok) throw new InvalidOperationException($"另存文档失败 (errors={e}, warnings={w})");
-                return SwModuleHelpers.Ok("doc_save", $"已另存为: {saveAsPath}", new Dictionary<string, object> { ["path"] = saveAsPath });
+                savedPath = saveAsPath;
+                docTitle = SwModuleHelpers.Safe(() => doc.GetTitle(), docTitle);
             }
-
-            if (string.IsNullOrWhiteSpace(doc.GetPathName()))
+            else
             {
-                throw new InvalidOperationException("当前文档尚未保存过路径，请传入 saveAsPath 指定保存位置。");
+                if (string.IsNullOrWhiteSpace(doc.GetPathName()))
+                {
+                    throw new InvalidOperationException("当前文档尚未保存过路径，请传入 saveAsPath 指定保存位置。");
+                }
+
+                bool saved = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref e, ref w);
+                if (!saved) throw new InvalidOperationException($"保存文档失败 (errors={e}, warnings={w})");
+                savedPath = doc.GetPathName();
             }
 
-            bool saved = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref e, ref w);
-            if (!saved) throw new InvalidOperationException($"保存文档失败 (errors={e}, warnings={w})");
-            return SwModuleHelpers.Ok("doc_save", $"文档已保存: {doc.GetPathName()}", new Dictionary<string, object> { ["path"] = doc.GetPathName() });
+            bool closed = false;
+            if (closeAfterSave && swApp != null && !string.IsNullOrWhiteSpace(docTitle))
+            {
+                swApp.CloseDoc(docTitle);
+                closed = true;
+            }
+
+            var data = new Dictionary<string, object>
+            {
+                ["path"] = savedPath,
+                ["closed"] = closed
+            };
+            if (closed)
+            {
+                data["closedTitle"] = docTitle;
+                data["openWindowCount"] = SwModuleHelpers.GetOpenModelWindowCount(swApp);
+            }
+
+            string msg = closed ? $"已保存并关闭子窗口: {savedPath}" : $"文档已保存: {savedPath}";
+            return SwModuleHelpers.Ok(forceCloseDefault ? "save_and_close" : "doc_save", msg, data);
+        }
+
+        public static Dictionary<string, object> CloseInactiveWindows(ISldWorks swApp, Dictionary<string, object> args)
+        {
+            if (swApp == null) throw new InvalidOperationException("SOLIDWORKS 实例未连接。");
+
+            bool saveDirty = SwModuleHelpers.GetBoolAny(args, false, "saveDirty", "save_dirty");
+            bool keepActive = SwModuleHelpers.GetBoolAny(args, true, "keepActive", "keep_active");
+            string keepTitle = JsonHelper.GetString(args, "keepTitle", null) ?? JsonHelper.GetString(args, "keep", null);
+            if (keepActive && string.IsNullOrWhiteSpace(keepTitle))
+            {
+                var active = swApp.ActiveDoc as IModelDoc2;
+                keepTitle = SwModuleHelpers.Safe(() => active?.GetTitle(), "");
+            }
+
+            int beforeCount = SwModuleHelpers.GetOpenModelWindowCount(swApp);
+            var closed = new List<string>();
+            var saved = new List<string>();
+            var skippedDirty = new List<string>();
+            var failed = new List<string>();
+
+            foreach (var d in SwModuleHelpers.GetOpenDocumentsSafe(swApp))
+            {
+                string title = SwModuleHelpers.Safe(() => d.GetTitle(), "");
+                if (string.IsNullOrWhiteSpace(title)) continue;
+                if (!string.IsNullOrWhiteSpace(keepTitle) && string.Equals(title, keepTitle, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bool isDirty = SwModuleHelpers.Safe(() => d.GetSaveFlag(), false);
+                string docPath = SwModuleHelpers.Safe(() => d.GetPathName(), "");
+
+                if (isDirty)
+                {
+                    if (!saveDirty || string.IsNullOrWhiteSpace(docPath))
+                    {
+                        skippedDirty.Add(title);
+                        continue;
+                    }
+                    try
+                    {
+                        int e = 0, w = 0;
+                        bool ok = d.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref e, ref w);
+                        if (!ok)
+                        {
+                            skippedDirty.Add($"{title} (保存失败 e={e})");
+                            continue;
+                        }
+                        saved.Add(title);
+                    }
+                    catch (Exception ex)
+                    {
+                        skippedDirty.Add($"{title} ({ex.Message})");
+                        continue;
+                    }
+                }
+
+                try
+                {
+                    swApp.CloseDoc(title);
+                    closed.Add(title);
+                }
+                catch (Exception ex)
+                {
+                    failed.Add($"{title} ({ex.Message})");
+                }
+            }
+
+            int afterCount = SwModuleHelpers.GetOpenModelWindowCount(swApp);
+            var data = new Dictionary<string, object>
+            {
+                ["keptDocument"] = keepTitle ?? "",
+                ["openWindowCountBefore"] = beforeCount,
+                ["openWindowCountAfter"] = afterCount,
+                ["closedCount"] = closed.Count,
+                ["closed"] = closed,
+                ["saved"] = saved,
+                ["skippedDirty"] = skippedDirty,
+                ["failed"] = failed
+            };
+            string warn = BuildWindowWarning(afterCount);
+            if (!string.IsNullOrEmpty(warn)) data["windowWarning"] = warn;
+
+            return SwModuleHelpers.Ok("close_inactive_windows", $"已关闭 {closed.Count} 个非活动子窗口（剩余 {afterCount} 个窗口，跳过未保存 {skippedDirty.Count} 个）", data);
         }
 
         public static Dictionary<string, object> SelectEntity(IModelDoc2 doc, Dictionary<string, object> args)

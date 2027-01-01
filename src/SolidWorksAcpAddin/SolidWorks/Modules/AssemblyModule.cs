@@ -78,11 +78,34 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
             string assyTitle = doc.GetTitle();
             string config = JsonHelper.GetString(args, "configuration", "");
 
-            // SolidWorks API rule: AddComponent5 requires the component document to be loaded in memory first!
+            // SolidWorks API rule: AddComponent5 requires the component document to be loaded in memory first.
+            // Open silently with DocumentVisible(false) inside try/finally so we don't leak MDI child windows / GDI handles.
             string ext = Path.GetExtension(fullPath).ToLowerInvariant();
             int compType = ext == ".sldasm" ? (int)swDocumentTypes_e.swDocASSEMBLY : (int)swDocumentTypes_e.swDocPART;
-            int openErr = 0, openWarn = 0;
-            swApp.OpenDoc6(fullPath, compType, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, config ?? "", ref openErr, ref openWarn);
+            IModelDoc2 compDoc = null;
+            foreach (var existing in SwModuleHelpers.GetOpenDocumentsSafe(swApp))
+            {
+                string existingPath = SwModuleHelpers.Safe(() => existing.GetPathName(), "");
+                if (!string.IsNullOrEmpty(existingPath) && string.Equals(Path.GetFullPath(existingPath), fullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    compDoc = existing;
+                    break;
+                }
+            }
+
+            if (compDoc == null)
+            {
+                int openErr = 0, openWarn = 0;
+                try
+                {
+                    swApp.DocumentVisible(false, compType);
+                    compDoc = swApp.OpenDoc6(fullPath, compType, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, config ?? "", ref openErr, ref openWarn);
+                }
+                finally
+                {
+                    SwModuleHelpers.RestoreDocumentVisibility(swApp);
+                }
+            }
 
             int actErr = 0;
             swApp.ActivateDoc3(assyTitle, true, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref actErr);
@@ -106,14 +129,39 @@ namespace SolidWorksAcpAddin.SolidWorks.Modules
                 assy.FixComponent();
             }
 
+            // Close any standalone clean MDI child window for the inserted component while keeping its reference in the assembly.
+            string closedCompWindow = null;
+            bool keepCompWindow = SwModuleHelpers.GetBoolAny(args, false, "keepComponentWindow", "keep_component_window");
+            if (!keepCompWindow && compDoc != null)
+            {
+                string compTitle = SwModuleHelpers.Safe(() => compDoc.GetTitle(), "");
+                if (!string.IsNullOrWhiteSpace(compTitle) &&
+                    !string.Equals(compTitle, assyTitle, StringComparison.OrdinalIgnoreCase) &&
+                    !SwModuleHelpers.Safe(() => compDoc.GetSaveFlag(), false))
+                {
+                    try
+                    {
+                        swApp.CloseDoc(compTitle);
+                        closedCompWindow = compTitle;
+                    }
+                    catch { }
+                }
+            }
+
+            int reactErr = 0;
+            swApp.ActivateDoc3(assyTitle, true, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref reactErr);
             doc.EditRebuild3();
             doc.ViewZoomtofit2();
 
-            return SwModuleHelpers.Ok("assembly_insert_component", $"已插入零部件 `{added.Name2}`", new Dictionary<string, object>
+            var data = new Dictionary<string, object>
             {
                 ["componentName"] = added.Name2,
-                ["path"] = fullPath
-            });
+                ["path"] = fullPath,
+                ["openWindowCount"] = SwModuleHelpers.GetOpenModelWindowCount(swApp)
+            };
+            if (!string.IsNullOrEmpty(closedCompWindow)) data["closedComponentWindow"] = closedCompWindow;
+
+            return SwModuleHelpers.Ok("assembly_insert_component", $"已插入零部件 `{added.Name2}`" + (closedCompWindow != null ? $"（已自动关闭独立子窗口 `{closedCompWindow}`）" : ""), data);
         }
 
         public static Dictionary<string, object> ComponentOperation(ISldWorks swApp, IModelDoc2 doc, Dictionary<string, object> args)

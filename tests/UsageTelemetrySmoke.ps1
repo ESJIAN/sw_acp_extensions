@@ -43,7 +43,7 @@ try {
     if ($bytes[0] -ne 123 -or $raw -match 'sk-test1234567890|ghp_secret|AIzaABC|Bearer abc') { throw 'BOM or leaked secret' }
     $rows = @($raw.TrimEnd().Split([char]10) | ForEach-Object { ConvertFrom-Json $_ })
     if ($rows.Count -ne 16 -or $rows[0].promptSummary -ne '测试 [REDACTED]' -or
-        $rows[0].version -ne '1.0.6.0' -or !$rows[2].isAdhocCode -or $rows[2].adhocReason -ne 'com_script_inline' -or
+        $rows[0].version -ne '1.0.7.0' -or !$rows[2].isAdhocCode -or $rows[2].adhocReason -ne 'com_script_inline' -or
         $rows[4].adhocReason -ne 'raw_script_exec' -or $rows[6].isAdhocCode -or
         $rows[-3].toolCallCountInTurn -ne 6 -or $rows[-3].adhocReason -ne 'multi_step_burst' -or
         $rows[-2].isAdhocCode -or $rows[-1].adhocReason -ne 'retry_after_error' -or

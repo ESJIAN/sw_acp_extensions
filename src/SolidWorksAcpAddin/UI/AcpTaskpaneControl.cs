@@ -1068,7 +1068,7 @@ namespace SolidWorksAcpAddin.UI
             {
                 Timeout = TimeSpan.FromMilliseconds(2500)
             };
-            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "SolidWorksAcpAddin/1.0.6.0");
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "SolidWorksAcpAddin/1.0.7.0");
             return client;
         }
 

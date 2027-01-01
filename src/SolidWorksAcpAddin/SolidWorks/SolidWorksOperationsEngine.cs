@@ -71,7 +71,12 @@ namespace SolidWorksAcpAddin.SolidWorks
                         case "doc_close":
                             return DocumentViewAndSelectionModule.DocActivateOrClose(_swApp, "close", safeArgs);
                         case "doc_save":
-                            return DocumentViewAndSelectionModule.DocSave(RequireActiveDoc(), safeArgs);
+                            return DocumentViewAndSelectionModule.DocSave(_swApp, RequireActiveDoc(), safeArgs, false);
+                        case "save_and_close":
+                            return DocumentViewAndSelectionModule.DocSave(_swApp, RequireActiveDoc(), safeArgs, true);
+                        case "close_inactive_windows":
+                        case "cleanup_windows":
+                            return DocumentViewAndSelectionModule.CloseInactiveWindows(_swApp, safeArgs);
                         case "doc_info":
                         case "tree":
                             return ExecuteDocInfo(safeArgs);
@@ -316,7 +321,7 @@ namespace SolidWorksAcpAddin.SolidWorks
         {
             var modules = new Dictionary<string, object>
             {
-                ["document_view_selection"] = new[] { "status", "doc_list", "doc_new", "doc_open", "doc_activate", "doc_close", "doc_save", "doc_info", "select_entity", "clear_selection", "get_selection", "set_view", "display_style", "capture_screenshot", "rebuild_save", "run_sw_command", "run_macro" },
+                ["document_view_selection"] = new[] { "status", "doc_list", "doc_new", "doc_open", "doc_activate", "doc_close", "doc_save", "save_and_close", "close_inactive_windows", "doc_info", "select_entity", "clear_selection", "get_selection", "set_view", "display_style", "capture_screenshot", "rebuild_save", "run_sw_command", "run_macro" },
                 ["sketch_2d_3d"] = new[] { "sketch_create", "sketch_relation", "sketch_convert_offset" },
                 ["feature_modeling"] = new[] { "feature_extrude", "feature_revolve", "feature_sweep", "feature_loft", "feature_hole", "feature_fillet", "feature_chamfer", "feature_shell", "feature_pattern", "feature_mirror", "ref_geometry", "body_combine", "feature_state" },
                 ["sheet_metal"] = new[] { "sheet_metal_base", "sheet_metal_flatten" },
@@ -1340,16 +1345,64 @@ namespace SolidWorksAcpAddin.SolidWorks
             }
             string moduleName = JsonHelper.GetString(args, "module", "SolidWorksMacro");
             string procName = JsonHelper.GetString(args, "procedure", "main");
+            bool keepChildWindows = SwModuleHelpers.GetBoolAny(args, false, "keepChildWindows", "keep_child_windows");
+
+            var beforeTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var d in SwModuleHelpers.GetOpenDocumentsSafe(_swApp))
+            {
+                string t = SwModuleHelpers.Safe(() => d.GetTitle(), "");
+                if (!string.IsNullOrWhiteSpace(t)) beforeTitles.Add(t);
+            }
+            int windowsBefore = SwModuleHelpers.GetOpenModelWindowCount(_swApp);
+
             int err = 0;
-            bool ok = _swApp.RunMacro2(macroPath, moduleName, procName, (int)swRunMacroOption_e.swRunMacroUnloadAfterRun, out err);
+            bool ok;
+            try
+            {
+                ok = _swApp.RunMacro2(macroPath, moduleName, procName, (int)swRunMacroOption_e.swRunMacroUnloadAfterRun, out err);
+            }
+            finally
+            {
+                // Always restore DocumentVisible(true, ...) in case the macro toggled it off and failed/exited early.
+                SwModuleHelpers.RestoreDocumentVisibility(_swApp);
+            }
+
             if (!ok)
             {
                 throw new InvalidOperationException($"宏执行失败 (errorCode={err})。");
             }
-            return Ok("run_macro", $"宏执行完成: {macroPath}", new Dictionary<string, object>
+
+            string activeAfter = SwModuleHelpers.Safe(() => (_swApp.ActiveDoc as IModelDoc2)?.GetTitle(), "");
+            var leakedTitles = new List<string>();
+            foreach (var d in SwModuleHelpers.GetOpenDocumentsSafe(_swApp))
             {
-                ["macroPath"] = macroPath
-            });
+                string t = SwModuleHelpers.Safe(() => d.GetTitle(), "");
+                if (!string.IsNullOrWhiteSpace(t) && !beforeTitles.Contains(t))
+                {
+                    leakedTitles.Add(t);
+                }
+            }
+
+            var autoClosed = (!keepChildWindows && leakedTitles.Count > 0)
+                ? DocumentViewAndSelectionModule.AutoCleanupExcessPartWindows(_swApp, activeAfter, DocumentViewAndSelectionModule.WindowWarningThreshold, leakedTitles)
+                : new List<string>();
+            int windowsAfter = SwModuleHelpers.GetOpenModelWindowCount(_swApp);
+
+            var data = new Dictionary<string, object>
+            {
+                ["macroPath"] = macroPath,
+                ["openWindowCountBefore"] = windowsBefore,
+                ["openWindowCountAfter"] = windowsAfter
+            };
+            if (leakedTitles.Count > 0) data["leakedWindows"] = leakedTitles;
+            if (autoClosed.Count > 0) data["autoClosedWindows"] = autoClosed;
+            string warn = DocumentViewAndSelectionModule.BuildWindowWarning(windowsAfter);
+            if (!string.IsNullOrEmpty(warn)) data["windowWarning"] = warn;
+
+            string msg = autoClosed.Count > 0
+                ? $"宏执行完成: {macroPath}（已自动清理 {autoClosed.Count} 个新建零件子窗口）"
+                : $"宏执行完成: {macroPath}";
+            return Ok("run_macro", msg, data);
         }
 
         #region Helpers

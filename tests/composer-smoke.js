@@ -394,7 +394,7 @@ async function testImages() {
   msg('prompt_completed');
   msg('conversation_loaded', { conversation: { id: 'images', entries: [] } });
   type('');
-  assert.equal(find('#addinVersion').textContent, 'v1.0.6.0');
+  assert.equal(find('#addinVersion').textContent, 'v1.0.7.0');
   // jsdom provides FileReader, but no raster decoder.
   window.Image = class { naturalWidth = 1; naturalHeight = 1; async decode() {} };
   const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';

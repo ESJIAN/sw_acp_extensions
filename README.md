@@ -1,6 +1,6 @@
 # SOLIDWORKS ACP CLI Agent Sidebar
 
-[![Version](https://img.shields.io/badge/version-v1.0.6.0-blue.svg)](#版本演进摘要)
+[![Version](https://img.shields.io/badge/version-v1.0.7.0-blue.svg)](#版本演进摘要)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](#环境要求)
 [![Runtime](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4.svg)](#环境要求)
 [![Protocol](https://img.shields.io/badge/protocol-ACP%20v1%20(JSON--RPC%202.0)-0A7EA4.svg)](#核心特性)
@@ -111,12 +111,12 @@ flowchart LR
 
 ```text
 sw_acp_extensions/
-├── manifest.json                         # 插件版本与 CLI 能力清单 (v1.0.6.0)
+├── manifest.json                         # 插件版本与 CLI 能力清单 (v1.0.7.0)
 ├── PERFORMANCE-1.0.4.md                  # 1.0.4.0 性能复查与现场实测基线记录
 ├── SolidWorksAcpAddin.sln                # Visual Studio 解决方案
 ├── src/SolidWorksAcpAddin/
 │   ├── SwAcpAddin.cs                     # SOLIDWORKS COM 插件入口与任务窗格注册
-│   ├── Properties/AssemblyInfo.cs        # 程序集版本信息 (1.0.6.0)
+│   ├── Properties/AssemblyInfo.cs        # 程序集版本信息 (1.0.7.0)
 │   ├── Config/                           # 配置持久化与会话记忆存储
 │   ├── Acp/                              # ACP 客户端会话、模型定义、Skill 发现与脱敏遥测
 │   │   ├── AcpClientSession.cs
@@ -278,12 +278,12 @@ powershell -ExecutionPolicy Bypass -File .\tests\UsageTelemetrySmoke.ps1
 
 ### 隔离发布打包
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -OutputSubDir bin\Release-1.0.6.0 -SkipSkillSync
-.\bin\Release-1.0.6.0\CheckedMacroSmoke.exe
-.\bin\Release-1.0.6.0\AcpVerificationRunner.exe --offline
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -OutputSubDir bin\Release-1.0.7.0 -SkipSkillSync
+.\bin\Release-1.0.7.0\CheckedMacroSmoke.exe
+.\bin\Release-1.0.7.0\AcpVerificationRunner.exe --offline
 powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
 ```
-打包产物输出至 `bin\SolidWorksAcpAddin-v1.0.6.0-win-x64.zip`（若同名 ZIP 已存在则拒绝覆盖）。
+打包产物输出至 `bin\SolidWorksAcpAddin-v1.0.7.0-win-x64.zip`（若同名 ZIP 已存在则拒绝覆盖）。
 
 ---
 
@@ -303,6 +303,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
 
 | 版本 | 核心变更 |
 | --- | --- |
+| **`v1.0.7.0`** | 修复批量新建/打开多零件时 MDI 子窗口未关闭导致的 GDI/OpenGL 句柄耗尽卡顿与 `sldExitAppResu.dll` 崩溃：`doc_new` / `doc_open` 支持 `--visible false` 后台无窗口模式（`try/finally` 强制恢复 `DocumentVisible(true, ...)`）；`doc_save` 支持 `--close true` 并新增 `save_and_close` 与 `close_inactive_windows`；`assembly_insert_component` 默认后台静默加载并自动关闭独立子窗口；`run_macro` 增加可见性恢复与泄漏零件子窗口自动清理；内置 MDI 子窗口数量看门狗（超过 6 个告警并自动清理干净已保存零件子窗口） |
 | **`v1.0.6.0`** | 输入框支持 `Ctrl+V` 粘贴截图/复制图片文件与拖拽附图（最多 6 张、长边压缩至 `1920px`、Lightbox 全屏预览、ACP 原生 `image` 内容块与路径回退兜底）；新增 `run_macro_checked` 可信文本宏检查命令、`manifest.json` 与 `scripts/package.ps1` 隔离发布打包脚本 |
 | **`v1.0.5.0`** | 运行中支持 **队列模式（FIFO 自动排空）** 与 **打断模式（`session/cancel` + 挂起审批解锁 + `4s` 超时防死锁）** 及 `Alt+Enter` 临时反选；新增可见待发队列栏（插队打断、移回编辑并还原附件、删除）与手动停止自动暂停队列 |
 | **`v1.0.4.0`** | 性能优化与诊断加固：技能目录与 CLI 路径 `30s` TTL 缓存（`/refresh-skills`）、多选 `IMeasure` 自动裁剪、`verify --include-mass false`、管道回包超时保护（`5s`/`30s` 防重放）与 `fallbackReason`、历史估算/公式渲染缓存；附 [`PERFORMANCE-1.0.4.md`](PERFORMANCE-1.0.4.md) |
