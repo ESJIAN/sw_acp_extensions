@@ -9,6 +9,9 @@ using SolidWorks.Interop.sldworks;
 using SolidWorksAcpAddin.Acp;
 using SolidWorksAcpAddin.SolidWorks;
 
+[assembly: System.Reflection.AssemblyVersion("1.0.6.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.6.0")]
+
 namespace SolidWorksAcpCli
 {
     /// <summary>
@@ -46,18 +49,37 @@ namespace SolidWorksAcpCli
                 return 2;
             }
 
+            try
+            {
+                var name = action.ToLowerInvariant().Replace('-', '_');
+                var result = name == "run_macro_checked"
+                    ? CheckedMacro.Run(parsedArgs, Dispatch)
+                    : Dispatch(action, parsedArgs);
+                if (name == "list_capabilities" || name == "capabilities")
+                    result["cliActions"] = new[] { "run_macro_checked" };
+                Console.WriteLine(JsonHelper.Serialize(result));
+                return JsonHelper.GetBool(result, "ok") ? 0 : 1;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(JsonHelper.Serialize(new { ok = false, action, error = ex.Message }));
+                return 1;
+            }
+        }
+
+        private static Dictionary<string, object> Dispatch(string action, Dictionary<string, object> parsedArgs)
+        {
             // 1. Primary Fast Path: In-process SolidWorksAcpAddin Named Pipe Bridge
             //    (If SolidWorks hasn't been restarted yet after a CLI upgrade and returns "未知操作",
             //     seamlessly fall through to the up-to-date local engine via COM!)
-            if (TryExecuteViaAddinPipe(action, parsedArgs, out string pipeResponseJson))
+            if (TryExecuteViaAddinPipe(action, parsedArgs, out string pipeResponseJson, out string fallbackReason))
             {
                 var respObj = JsonHelper.DeserializeObject(pipeResponseJson);
                 bool isOk = JsonHelper.GetBool(respObj, "ok", false);
                 string errText = JsonHelper.GetString(respObj, "error", "") ?? "";
                 if (isOk || !errText.StartsWith("未知操作", StringComparison.Ordinal))
                 {
-                    Console.WriteLine(pipeResponseJson);
-                    return isOk ? 0 : 1;
+                    return respObj;
                 }
             }
 
@@ -81,41 +103,41 @@ namespace SolidWorksAcpCli
 
                 if (swApp == null && !canRunHeadless)
                 {
-                    Console.WriteLine(JsonHelper.Serialize(new Dictionary<string, object>
+                    return new Dictionary<string, object>
                     {
                         ["ok"] = false,
                         ["action"] = action,
                         ["error"] = "未能连接到正在运行的 SOLIDWORKS 实例（插件管道与 SldWorks.Application COM 均未响应，请确认 SOLIDWORKS 已启动）。"
-                    }));
-                    return 1;
+                    };
                 }
 
                 var engine = new SolidWorksOperationsEngine(swApp);
                 var result = engine.Execute(action, parsedArgs);
                 result["transport"] = "com_fallback";
-                Console.WriteLine(JsonHelper.Serialize(result));
-                return JsonHelper.GetBool(result, "ok", false) ? 0 : 1;
+                result["fallbackReason"] = fallbackReason;
+                return result;
             }
             catch (Exception ex)
             {
-                Console.WriteLine(JsonHelper.Serialize(new Dictionary<string, object>
+                return new Dictionary<string, object>
                 {
                     ["ok"] = false,
                     ["action"] = action,
                     ["error"] = ex.Message
-                }));
-                return 1;
+                };
             }
         }
 
-        private static bool TryExecuteViaAddinPipe(string action, Dictionary<string, object> args, out string responseJson)
+        private static bool TryExecuteViaAddinPipe(string action, Dictionary<string, object> args, out string responseJson, out string fallbackReason)
         {
             responseJson = null;
+            fallbackReason = "unsupported_action";
+            bool dispatched = false;
             try
             {
-                using (var client = new NamedPipeClientStream(".", SolidWorksCommandPipeServer.PIPE_NAME, PipeDirection.InOut, PipeOptions.None))
+                using (var client = new NamedPipeClientStream(".", SolidWorksCommandPipeServer.PIPE_NAME, PipeDirection.InOut, PipeOptions.Asynchronous))
                 {
-                    client.Connect(1200);
+                    client.Connect(200);
                     using (var writer = new StreamWriter(client, new UTF8Encoding(false), 4096, true) { AutoFlush = true, NewLine = "\n" })
                     using (var reader = new StreamReader(client, Encoding.UTF8, false, 4096, true))
                     {
@@ -124,21 +146,38 @@ namespace SolidWorksAcpCli
                             ["action"] = action,
                             ["args"] = args ?? new Dictionary<string, object>()
                         });
+                        dispatched = true;
                         writer.WriteLine(payload);
-                        string line = reader.ReadLine();
-                        if (!string.IsNullOrWhiteSpace(line))
+                        var read = reader.ReadLineAsync();
+                        // Bound probes only. Long-running CAD edits must not be interrupted or replayed.
+                        string probe = action.ToLowerInvariant().Replace('-', '_');
+                        int timeout = probe == "verify" || probe == "get_selection" ? 30000 :
+                            probe == "status" || probe == "ping" ? 5000 : 0;
+                        if (timeout > 0 && !read.Wait(timeout))
                         {
-                            responseJson = line;
-                            return true;
+                            throw new TimeoutException("SOLIDWORKS 管道等待超时 (" + timeout + " ms)，请检查宿主是否忙碌或有模态窗口。");
                         }
+                        responseJson = read.GetAwaiter().GetResult();
+                        if (string.IsNullOrWhiteSpace(responseJson)) throw new EndOfStreamException();
+                        return true;
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Pipe not available; caller will fall back to COM
+                if (!dispatched)
+                {
+                    fallbackReason = "pipe_connect_" + ex.GetType().Name;
+                    return false;
+                }
+                responseJson = JsonHelper.Serialize(new Dictionary<string, object>
+                {
+                    ["ok"] = false, ["action"] = action, ["transport"] = "pipe",
+                    ["executionUnknown"] = true,
+                    ["error"] = "请求已发送，未确认执行结果，未重复执行: " + ex.GetBaseException().Message
+                });
+                return true;
             }
-            return false;
         }
 
         private static Dictionary<string, object> ParseCliArguments(string[] argv, int startIndex)
@@ -217,12 +256,18 @@ namespace SolidWorksAcpCli
 
         private static void PrintHelp()
         {
-            Console.WriteLine(@"SolidWorks ACP Native Automation CLI (sw-cli.exe · 10 Modules / 64 Actions)
+            Console.WriteLine(@"SolidWorks ACP Native Automation CLI (sw-cli.exe · 11 Modules + CLI wrappers)
 用法:
   sw-cli.exe <action> [--key value ...] [--json '{...}'] [--json-file <path>]
 
-[0] 能力发现
-  list_capabilities          列出全部 10 大原生模块与支持的操作名
+[0] 能力发现与闭环几何验证 (Token 高效 · 0.001 mm 精度)
+  list_capabilities          列出全部原生模块与支持的操作名
+  verify                     快速体检与位姿查询 (--components a,b --selected --include-poses true)
+  interference               紧凑原生干涉检查 (--components a,b --coincidence-as-interference false --max-pairs 20)
+  clearance                  精确最小间隙或扫描平面遮挡检测 (--from A [--to B] | --scan-origin x,y,z --plane xz --radius 1000 --band 10 --ignore a,b --rays 36)
+  snapshot                   保存当前模型轻量状态快照 (--tag latest)
+  diff                       对比当前模型与快照的增量变化 (--since latest)
+  preview-grid               生成单张 2x2 四视图拼图 JPEG 供人工终审 (--focus <comp> --width 960 --height 540 --quality 82 --out <path>)
 
 [1] 文档生命周期、选择集与视图显示
   status                     检查连接与当前活动文档
@@ -240,6 +285,7 @@ namespace SolidWorksAcpCli
   capture_screenshot         导出高清视口截图 PNG (--view iso --outputPath <png>)
   rebuild_save               强制重建并可选保存 (--save true)
   run_sw_command / run_macro 执行原生 swCommands_e 命令 (--commandId <id>) 或 .swp 宏 (--path <swp>)
+  run_macro_checked          文本宏副本 GBK/CRLF (--path <swb> --module <name> --procedure <entry> --logPath <file> [--timeoutMs 30000] [--encoding utf8|gbk])
 
 [2] 2D/3D 草图绘制与几何约束 (单位: mm / deg)
   sketch_create              在基准面或选中平面批量绘制图元 (--json '{""plane"":""front"",""entities"":[...]}')

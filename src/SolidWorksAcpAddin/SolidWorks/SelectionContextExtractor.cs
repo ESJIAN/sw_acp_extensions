@@ -553,7 +553,17 @@ namespace SolidWorksAcpAddin.SolidWorks
             return func();
         }
 
-        private SelectionContextSnapshot CaptureCurrentSelectionInternal(int maxItems)
+        public SelectionContextSnapshot CaptureDocumentIdentity()
+        {
+            return ExecuteOnUiThread(() => CaptureCurrentSelectionInternal(0, identityOnly: true));
+        }
+
+        public SelectionContextSnapshot CaptureAutomaticSelection()
+        {
+            return ExecuteOnUiThread(() => CaptureCurrentSelectionInternal(25, automatic: true));
+        }
+
+        private SelectionContextSnapshot CaptureCurrentSelectionInternal(int maxItems, bool identityOnly = false, bool automatic = false)
         {
             var snapshot = new SelectionContextSnapshot
             {
@@ -570,6 +580,7 @@ namespace SolidWorksAcpAddin.SolidWorks
 
             snapshot.documentTitle = SafeCall(() => doc.GetTitle(), "");
             snapshot.documentPath = SafeCall(() => doc.GetPathName(), "");
+            if (identityOnly) return snapshot;
             snapshot.documentType = FormatDocumentType(SafeCall(() => doc.GetType(), 0));
             snapshot.activeConfiguration = SafeCall(() => (doc.ConfigurationManager?.ActiveConfiguration)?.Name, "");
 
@@ -587,17 +598,15 @@ namespace SolidWorksAcpAddin.SolidWorks
                 object obj = SafeCall(() => selMgr.GetSelectedObject6(idx, -1), null);
                 var comp = SafeCall(() => selMgr.GetSelectedObjectsComponent4(idx, -1) as IComponent2, null);
 
-                var item = ExtractEntityDetails(doc, idx, selType, obj, comp);
+                var item = ExtractEntityDetails(doc, idx, selType, obj, comp, automatic && idx > 4);
                 if (item != null)
                 {
                     snapshot.items.Add(item);
                 }
             }
 
-            // Run SolidWorks native IMeasure engine on current selection (<1ms in-process)
-            // so exact distance, hole center-to-center distance, angle, diameter, perimeter, and total length/area
-            // are immediately available without any external scripts.
-            if (count > 0)
+            // IMeasure operates on the whole selection, not just the displayed items.
+            if (count > 0 && (!automatic || count <= 4))
             {
                 PopulateNativeMeasureSummary(doc, count, snapshot.measurement);
             }
@@ -677,7 +686,8 @@ namespace SolidWorksAcpAddin.SolidWorks
             int index,
             swSelectType_e selType,
             object obj,
-            IComponent2 owningComp)
+            IComponent2 owningComp,
+            bool lightweight)
         {
             if (obj == null) return null;
 
@@ -692,21 +702,21 @@ namespace SolidWorksAcpAddin.SolidWorks
             // 1. Feature / Sketch / Plane / Axis / Mate / Folder
             if (obj is IFeature feature)
             {
-                PopulateFeatureItem(item, feature);
+                PopulateFeatureItem(item, feature, lightweight);
                 return item;
             }
 
             // 2. Face
             if (obj is IFace2 face)
             {
-                PopulateFaceItem(item, face, index);
+                PopulateFaceItem(item, face, index, lightweight);
                 return item;
             }
 
             // 3. Edge
             if (obj is IEdge edge)
             {
-                PopulateEdgeItem(item, edge, index);
+                PopulateEdgeItem(item, edge, index, lightweight);
                 return item;
             }
 
@@ -720,7 +730,7 @@ namespace SolidWorksAcpAddin.SolidWorks
             // 5. Assembly Component
             if (obj is IComponent2 component)
             {
-                PopulateComponentItem(item, component);
+                PopulateComponentItem(item, component, lightweight);
                 return item;
             }
 
@@ -748,7 +758,7 @@ namespace SolidWorksAcpAddin.SolidWorks
             return item;
         }
 
-        private static void PopulateFeatureItem(SelectedEntityItem item, IFeature feature)
+        private static void PopulateFeatureItem(SelectedEntityItem item, IFeature feature, bool lightweight)
         {
             string typeName = SafeCall(() => feature.GetTypeName2(), "Feature");
             bool isSketch = string.Equals(typeName, "ProfileFeature", StringComparison.OrdinalIgnoreCase)
@@ -757,6 +767,7 @@ namespace SolidWorksAcpAddin.SolidWorks
             item.kind = isSketch ? "Sketch" : "Feature";
             item.name = SafeCall(() => feature.Name, "UnnamedFeature");
             item.featureTypeName = typeName;
+            if (lightweight) { item.geometry["detailsOmitted"] = true; return; }
 
             // Suppression check in active configuration
             try
@@ -928,7 +939,7 @@ namespace SolidWorksAcpAddin.SolidWorks
             };
         }
 
-        private static void PopulateFaceItem(SelectedEntityItem item, IFace2 face, int index)
+        private static void PopulateFaceItem(SelectedEntityItem item, IFace2 face, int index, bool lightweight)
         {
             item.kind = "Face";
             var ownerFeat = SafeCall(() => face.GetFeature() as IFeature, null);
@@ -938,6 +949,7 @@ namespace SolidWorksAcpAddin.SolidWorks
                 ? $"面 #{index} (属于 {item.ownerFeatureName})"
                 : $"面 #{index}";
 
+            if (lightweight) { item.geometry["detailsOmitted"] = true; return; }
             double areaM2 = SafeCall(() => face.GetArea(), 0.0);
             if (areaM2 > 0)
             {
@@ -1048,10 +1060,11 @@ namespace SolidWorksAcpAddin.SolidWorks
             }
         }
 
-        private static void PopulateEdgeItem(SelectedEntityItem item, IEdge edge, int index)
+        private static void PopulateEdgeItem(SelectedEntityItem item, IEdge edge, int index, bool lightweight)
         {
             item.kind = "Edge";
             item.name = $"边线 #{index}";
+            if (lightweight) { item.geometry["detailsOmitted"] = true; return; }
 
             try
             {
@@ -1137,10 +1150,10 @@ namespace SolidWorksAcpAddin.SolidWorks
             catch { }
         }
 
-        private static void PopulateComponentItem(SelectedEntityItem item, IComponent2 comp)
+        private static void PopulateComponentItem(SelectedEntityItem item, IComponent2 comp, bool lightweight)
         {
             item.kind = "Component";
-            item.name = SafeCall(() => comp.Name2, "Component");
+            item.name = item.componentName ?? SafeCall(() => comp.Name2, "Component");
             item.componentName = item.name;
             item.referencedPath = SafeCall(() => comp.GetPathName(), "");
             item.suppressed = SafeCall(() => comp.IsSuppressed(), false);
@@ -1151,6 +1164,11 @@ namespace SolidWorksAcpAddin.SolidWorks
                 item.geometry["referencedConfiguration"] = refCfg;
             }
 
+            if (lightweight)
+            {
+                item.geometry["detailsOmitted"] = true;
+                return;
+            }
             try
             {
                 var xform = comp.Transform2;

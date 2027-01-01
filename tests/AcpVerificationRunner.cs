@@ -16,7 +16,7 @@ namespace SolidWorksAcpTests
             Console.OutputEncoding = Encoding.UTF8;
             try
             {
-                RunAsync().GetAwaiter().GetResult();
+                RunAsync(Array.IndexOf(args, "--offline") >= 0).GetAwaiter().GetResult();
                 Console.WriteLine("\n[ALL PASS] SolidWorks ACP 插件核心功能全部验证通过！");
                 return 0;
             }
@@ -27,7 +27,7 @@ namespace SolidWorksAcpTests
             }
         }
 
-        private static async Task RunAsync()
+        private static async Task RunAsync(bool offline)
         {
             Console.WriteLine("1. 测试外部 MCP Servers 配置归一化 (兼容 Claude/Cursor JSON 与 ACP 标准格式)...");
             string claudeStyleMcp = @"{
@@ -146,6 +146,7 @@ namespace SolidWorksAcpTests
             }
             Console.WriteLine("   -> PASS (完整 ACP 协议闭环联调成功)");
 
+            if (offline) return;
             // 4. Optional live smoke test with locally installed codebuddy-acp-server.cmd if present
             string realCli = @"D:\Computer\SDK\NodeJs\node-v24.13.1-win-x64\codebuddy-acp-server.cmd";
             if (File.Exists(realCli))

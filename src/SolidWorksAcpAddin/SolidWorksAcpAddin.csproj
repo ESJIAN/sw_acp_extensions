@@ -39,6 +39,7 @@
   <ItemGroup>
     <Reference Include="System" />
     <Reference Include="System.Core" />
+    <Reference Include="System.Net.Http" />
     <Reference Include="System.Drawing" />
     <Reference Include="System.Web.Extensions" />
     <Reference Include="System.Windows.Forms" />
@@ -88,7 +89,9 @@
     <Compile Include="Config\AddinSettings.cs" />
     <Compile Include="Config\SessionMemoryStore.cs" />
     <Compile Include="Acp\JsonHelper.cs" />
+    <Compile Include="Acp\UsageTelemetryLogger.cs" />
     <Compile Include="Acp\AcpModels.cs" />
+    <Compile Include="Acp\SkillDiscoveryService.cs" />
     <Compile Include="Acp\AcpClientSession.cs" />
     <Compile Include="SolidWorks\SelectionContextExtractor.cs" />
     <Compile Include="SolidWorks\SolidWorksOperationsEngine.cs" />
@@ -103,6 +106,7 @@
     <Compile Include="SolidWorks\Modules\DrawingModule.cs" />
     <Compile Include="SolidWorks\Modules\CaeSimulationModule.cs" />
     <Compile Include="SolidWorks\Modules\PdmVaultModule.cs" />
+    <Compile Include="SolidWorks\Modules\VerificationModule.cs" />
     <Compile Include="UI\AcpTaskpaneControl.cs">
       <SubType>UserControl</SubType>
     </Compile>
@@ -114,6 +118,7 @@
     <None Include="UI\web\styles.css" />
     <None Include="UI\web\icons.js" />
     <None Include="UI\web\markdown.js" />
+    <None Include="UI\web\choices.js" />
     <None Include="UI\web\app.js" />
     <EmbeddedResource Include="obj\sidebar.html">
       <LogicalName>SolidWorksAcpAddin.UI.web.sidebar.html</LogicalName>

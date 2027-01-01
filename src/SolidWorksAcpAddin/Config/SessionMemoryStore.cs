@@ -131,6 +131,8 @@ namespace SolidWorksAcpAddin.Config
         private List<SessionTabGroup> _groups = new List<SessionTabGroup>();
         private List<ConversationMeta> _conversations = new List<ConversationMeta>();
 
+        public string AttachmentDirectory => Path.Combine(_baseDir, "attachments");
+
         public SessionMemoryStore(string customBaseDir = null)
         {
             _baseDir = string.IsNullOrWhiteSpace(customBaseDir)

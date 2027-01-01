@@ -184,11 +184,29 @@
       </div>
     </div>
 
+    <!-- Pending Prompt Queue Bar -->
+    <div id="promptQueueBar" class="prompt-queue" role="region" aria-label="待发消息队列" hidden>
+      <div class="prompt-queue-hdr">
+        <span class="prompt-queue-title">
+          <span data-icon="queue" data-icon-size="12"></span>
+          <span id="promptQueueTitle">待发队列 (0)</span>
+          <span id="promptQueuePausedBadge" class="prompt-queue-paused" hidden>已暂停</span>
+        </span>
+        <button type="button" id="btnClearQueue" class="prompt-queue-clear" title="清空当前会话待发队列" hidden>清空</button>
+      </div>
+      <div id="promptQueueList" class="prompt-queue-list"></div>
+    </div>
+
     <!-- Rounded Composer Box -->
     <div class="composer-box">
-      <textarea id="promptInput" rows="2" placeholder="输入指令（Enter 发送，Shift+Enter 换行）..." aria-label="输入指令"></textarea>
+      <div id="mentionPopover" class="completion-menu" role="listbox" aria-label="引用 SolidWorks 对象" hidden></div>
+      <div id="slashPopover" class="completion-menu" role="listbox" aria-label="技能与命令" hidden></div>
+      <div id="composerContext" class="composer-context-bar" role="group" aria-label="已引用上下文"></div>
+      <div id="composerImages" class="composer-image-strip" role="group" aria-label="附图"></div>
+      <textarea id="promptInput" rows="2" placeholder="@ 引用对象，/ 选择技能，Enter 发送" aria-label="输入指令（Shift+Enter 换行）" aria-autocomplete="list" aria-haspopup="listbox"></textarea>
       <div class="composer-toolbar">
         <div class="composer-left">
+          <button type="button" id="btnPasteImages" class="icon-tool-btn" title="粘贴资源管理器中复制的图片文件" aria-label="粘贴图片文件"><span data-icon="image" data-icon-size="16"></span></button>
           <button type="button" id="btnPlusMenu" class="icon-tool-btn" title="附加选中特征上下文与快捷指令" aria-label="上下文与快捷指令" aria-expanded="false">
             <span data-icon="plus" data-icon-size="16"></span>
             <span id="plusAttachDot" class="attach-dot"></span>
@@ -213,10 +231,15 @@
           </button>
           <span id="turnStateText" style="display:none;">就绪</span>
 
+          <button type="button" id="btnBusySendMode" class="busy-mode-pill mode-queue" title="运行中发送模式：队列模式（当前回合结束后自动依次发送；点击切换为打断模式，Alt+Enter 临时反选）" aria-label="切换运行中发送模式">
+            <span id="busySendModeIcon" data-icon="queue" data-icon-size="12"></span>
+            <span id="busySendModeLabel">队列</span>
+          </button>
+
           <button type="button" id="btnSend" class="circle-send-btn" title="发送 (Enter)" aria-label="发送消息" disabled>
             <span data-icon="arrowUp" data-icon-size="15"></span>
           </button>
-          <button type="button" id="btnCancel" class="circle-stop-btn" title="停止当前生成" aria-label="停止生成">
+          <button type="button" id="btnCancel" class="circle-stop-btn" title="停止当前生成 (Esc)" aria-label="停止生成">
             <span data-icon="stop" data-icon-size="11"></span>
           </button>
         </div>
@@ -246,7 +269,7 @@
 <!-- Settings Drawer -->
 <div id="settingsDrawer" class="drawer" role="dialog" aria-modal="true" aria-label="ACP 外部 CLI 与 MCP 挂载配置">
   <div class="drawer-header">
-    <span>ACP 外部 CLI 与 MCP 挂载配置</span>
+    <span>ACP 外部 CLI 与 MCP 挂载配置 <span id="addinVersion" class="version-tag">v1.0.6.0</span></span>
     <button id="btnCloseSettings" class="ghost icon-btn" type="button" aria-label="关闭设置">
       <span data-icon="close" data-icon-size="15"></span>
     </button>
@@ -294,6 +317,13 @@
         <option value="dark">深色模式 (Dark)</option>
         <option value="light">浅色模式 (Light)</option>
         <option value="system">跟随系统颜色 (System)</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="cfgBusySendMode">运行中发送消息模式</label>
+      <select id="cfgBusySendMode">
+        <option value="queue">队列模式（当前回合结束后自动依次发送）</option>
+        <option value="interrupt">打断模式（立即中断当前回合并发送新消息）</option>
       </select>
     </div>
     <label class="chk chk-accent">
@@ -402,6 +432,9 @@
 </script>
 <script>
 /* __ACP_MARKDOWN_JS__ */
+</script>
+<script>
+/* __ACP_CHOICES_JS__ */
 </script>
 <script>
 /* __ACP_APP_JS__ */

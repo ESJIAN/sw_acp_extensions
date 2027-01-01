@@ -26,6 +26,7 @@ namespace SolidWorksAcpAddin.Config
         public string preferredModelValue { get; set; } = "";
         public string preferredThoughtLevel { get; set; } = "";
         public string preferredModeId { get; set; } = "";
+        public string busySendMode { get; set; } = "queue";
         public string workingDirectory { get; set; } = "";
         public bool autoSyncSelection { get; set; } = true;
         public bool allowClientFsAccess { get; set; } = true;
@@ -90,6 +91,7 @@ namespace SolidWorksAcpAddin.Config
                 autoSwitchSessionByPart = true,
                 showTabNumbers = false,
                 themeMode = "dark",
+                busySendMode = "queue",
                 workingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
                 autoSyncSelection = true,
                 allowClientFsAccess = true,
@@ -137,6 +139,7 @@ namespace SolidWorksAcpAddin.Config
                 ["preferredModelValue"] = preferredModelValue ?? "",
                 ["preferredThoughtLevel"] = preferredThoughtLevel ?? "",
                 ["preferredModeId"] = preferredModeId ?? "",
+                ["busySendMode"] = NormalizeBusySendMode(busySendMode),
                 ["workingDirectory"] = workingDirectory ?? "",
                 ["autoSyncSelection"] = autoSyncSelection,
                 ["allowClientFsAccess"] = allowClientFsAccess,
@@ -160,6 +163,7 @@ namespace SolidWorksAcpAddin.Config
                 preferredModelValue = JsonHelper.GetString(dict, "preferredModelValue", ""),
                 preferredThoughtLevel = JsonHelper.GetString(dict, "preferredThoughtLevel", ""),
                 preferredModeId = JsonHelper.GetString(dict, "preferredModeId", ""),
+                busySendMode = NormalizeBusySendMode(JsonHelper.GetString(dict, "busySendMode", "queue")),
                 workingDirectory = JsonHelper.GetString(dict, "workingDirectory", ""),
                 autoSyncSelection = JsonHelper.GetBool(dict, "autoSyncSelection", true),
                 allowClientFsAccess = JsonHelper.GetBool(dict, "allowClientFsAccess", true),
@@ -198,6 +202,13 @@ namespace SolidWorksAcpAddin.Config
             }
 
             return s;
+        }
+
+        public static string NormalizeBusySendMode(string mode)
+        {
+            return string.Equals(mode, "interrupt", StringComparison.OrdinalIgnoreCase)
+                ? "interrupt"
+                : "queue";
         }
 
         public string GetPreferredAutoConnectProfileId()

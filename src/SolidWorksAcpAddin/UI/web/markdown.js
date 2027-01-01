@@ -512,7 +512,20 @@
 
   const DOUBLE_STRUCK_MAP = { C:'ℂ', H:'ℍ', N:'ℕ', P:'ℙ', Q:'ℚ', R:'ℝ', Z:'ℤ' };
 
+  // Stable formulas recur on every frame as the active response grows.
+  const mathCache = new Map();
   function compileLatexToMathML(latexSrc, displayMode) {
+    const key = (displayMode ? 'D' : 'I') + latexSrc;
+    if (mathCache.has(key)) return mathCache.get(key);
+    const html = renderFormula(latexSrc, displayMode);
+    if (key.length <= 2048 && html.length <= 8192) {
+      if (mathCache.size >= 256) mathCache.delete(mathCache.keys().next().value);
+      mathCache.set(key, html);
+    }
+    return html;
+  }
+
+  function renderFormula(latexSrc, displayMode) {
     const src = String(latexSrc || '').trim();
     if (!src) return '';
     let pos = 0;
@@ -1124,9 +1137,27 @@
     return restoreTokens(out.join(''), tokenBank);
   }
 
-  function renderRichContent(md) {
+  // Only cache complete segments before a fence. The trailing paragraph/table can still change.
+  const completedSegments = new Map();
+  let segmentEntities;
+  function completedSegment(text) {
+    const entities = knownEntitiesProvider();
+    if (entities !== segmentEntities) {
+      completedSegments.clear();
+      segmentEntities = entities;
+    }
+    if (completedSegments.has(text)) return completedSegments.get(text);
+    const html = renderMarkdownBlockSegment(text);
+    if (text.length <= 8192 && html.length <= 32768) {
+      if (completedSegments.size >= 64) completedSegments.delete(completedSegments.keys().next().value);
+      completedSegments.set(text, html);
+    }
+    return html;
+  }
+
+  function renderRichContent(md, onChoices) {
     if (!md) return '';
-    const src = String(md);
+    const src = onChoices ? String(md).replace(/```acp-choices[ \t]*$/i, '$&\n') : String(md);
     const fenceRegex = /```([^\n`]*)\n([\s\S]*?)(?:```|$)/g;
     let html = '';
     let lastIndex = 0;
@@ -1134,12 +1165,14 @@
 
     while ((match = fenceRegex.exec(src)) !== null) {
       if (match.index > lastIndex) {
-        html += renderMarkdownBlockSegment(src.slice(lastIndex, match.index));
+        html += completedSegment(src.slice(lastIndex, match.index));
       }
       const lang = (match[1] || '').trim() || 'code';
       const codeBody = match[2] || '';
       const langLower = lang.toLowerCase();
-      if (langLower === 'math' || langLower === 'latex' || langLower === 'katex') {
+      if (onChoices && langLower === 'acp-choices') {
+        html += onChoices(codeBody, match[0].endsWith('```'));
+      } else if (langLower === 'math' || langLower === 'latex' || langLower === 'katex') {
         html += compileLatexToMathML(codeBody, true);
       } else {
         const encodedForCopy = encodeURIComponent(codeBody);

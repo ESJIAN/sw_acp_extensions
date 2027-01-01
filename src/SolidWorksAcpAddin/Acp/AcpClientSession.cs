@@ -33,9 +33,26 @@ namespace SolidWorksAcpAddin.Acp
         private bool _allowClientFsAccess = true;
         private volatile bool _autoApprovePermissions = true;
         private volatile bool _suppressSessionUpdates;
+        private readonly object _activePromptLock = new object();
+        private string _activePromptRequestId;
+        private string _activePromptSessionId;
+        private bool _activePromptCancelRequested;
+        private CancellationTokenSource _activePromptCancelFallbackCts;
+        public const int CancelFallbackTimeoutMs = 4000;
+        public bool LastTurnWasCancelled { get; private set; }
+        private readonly ConcurrentDictionary<string, UsageTelemetryLogger.Turn> _usageTurns =
+            new ConcurrentDictionary<string, UsageTelemetryLogger.Turn>();
         private string _activeProcessSignature;
         private readonly ConcurrentDictionary<string, bool> _replayedHistoryBySession
             = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, bool> _choiceHints = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+
+        private string ChoiceHint(string sessionId)
+        {
+            if (!_choiceHints.TryAdd(sessionId, true)) return "";
+            return "需要用户选择方案、选项或参数时，可输出以 ```acp-choices 开始、以 ``` 结束的 JSON 代码块，recommended 从 1 起。\n" +
+                "{\"title\":\"方案选择\",\"questions\":[{\"id\":\"q1\",\"question\":\"选哪种？\",\"multi\":false,\"recommended\":1,\"options\":[{\"label\":\"A\",\"description\":\"说明\"},{\"label\":\"B\"}]}]}\n";
+        }
 
         private class PendingPermissionItem
         {
@@ -56,6 +73,7 @@ namespace SolidWorksAcpAddin.Acp
         public string AgentVersion { get; private set; }
         public int NegotiatedProtocolVersion { get; private set; }
         public bool SupportsEmbeddedContext { get; private set; }
+        public bool SupportsImages { get; private set; } = true;
         public bool SupportsLoadSession { get; private set; }
         public bool LastSessionWasResumedNatively { get; private set; }
         public Dictionary<string, object> SessionModes { get; private set; }
@@ -152,6 +170,7 @@ namespace SolidWorksAcpAddin.Acp
                 _allowClientFsAccess = allowClientFsAccess;
                 _autoApprovePermissions = autoApprovePermissions;
                 _replayedHistoryBySession.Clear();
+                _choiceHints.Clear();
 
                 ProcessStartInfo psi = BuildWindowsProcessStartInfo(command.Trim(), rawArgs ?? "", cwd, extraEnv, autoApprovePermissions);
                 Log("info", $"正在启动 ACP Agent: {psi.FileName} {psi.Arguments} (cwd: {cwd})");
@@ -187,7 +206,7 @@ namespace SolidWorksAcpAddin.Acp
                     {
                         ["name"] = "solidworks-acp-addin",
                         ["title"] = "SolidWorks ACP Sidebar",
-                        ["version"] = "1.2.0"
+                        ["version"] = "1.0.6.0"
                     },
                     ["clientCapabilities"] = new Dictionary<string, object>
                     {
@@ -216,6 +235,7 @@ namespace SolidWorksAcpAddin.Acp
                 var agentCaps = JsonHelper.GetDict(initResult, "agentCapabilities");
                 var promptCaps = JsonHelper.GetDict(agentCaps, "promptCapabilities");
                 SupportsEmbeddedContext = JsonHelper.GetBool(promptCaps, "embeddedContext", false);
+                SupportsImages = JsonHelper.GetBool(promptCaps, "image", true);
                 SupportsLoadSession = JsonHelper.GetBool(agentCaps, "loadSession", false) ||
                                       JsonHelper.GetBool(agentCaps, "load_session", false);
 
@@ -335,7 +355,9 @@ namespace SolidWorksAcpAddin.Acp
             string userText,
             SelectionContextSnapshot selectionSnapshot,
             string priorHistoryReplayContext,
-            CancellationToken cancellationToken = default(CancellationToken))
+            CancellationToken cancellationToken = default(CancellationToken),
+            List<object> mentions = null, List<object> skills = null,
+            List<object> webLinks = null, List<PromptImage> images = null)
         {
             EnsureSessionActive();
             string curSid = SessionId;
@@ -348,8 +370,13 @@ namespace SolidWorksAcpAddin.Acp
                 historyToInject = priorHistoryReplayContext;
             }
 
+            bool hasImages = images != null && images.Count > 0;
+            if (hasImages && string.IsNullOrWhiteSpace(userText)) userText = "请查看附图";
             var blocks = AcpPromptBuilder.BuildPromptBlocks(
-                userText, selectionSnapshot, SupportsEmbeddedContext, historyToInject);
+                userText, selectionSnapshot, SupportsEmbeddedContext, historyToInject, mentions, skills, webLinks);
+            var instruction = blocks[blocks.Count - 1];
+            instruction["text"] = ChoiceHint(curSid) + instruction["text"];
+            AcpPromptBuilder.AppendImages(blocks, images, SupportsImages);
 
             var promptParams = new Dictionary<string, object>
             {
@@ -358,17 +385,161 @@ namespace SolidWorksAcpAddin.Acp
             };
 
             // Prompts can run for minutes while the agent reasons, calls MCP tools, and awaits permissions.
-            return await SendRequestAsync("session/prompt", promptParams, Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            var turn = new UsageTelemetryLogger.Turn(curSid, userText);
+            _usageTurns[curSid] = turn;
+            string failure = null;
+            LastTurnWasCancelled = false;
+            CancellationTokenSource fallbackCts = new CancellationTokenSource();
+            bool cancelRequestedSnapshot = false;
+            try
+            {
+                Func<Task<Dictionary<string, object>>> send = () => SendRequestAsync(
+                    "session/prompt",
+                    promptParams,
+                    Timeout.Infinite,
+                    cancellationToken,
+                    onRegistered: (reqId) =>
+                    {
+                        lock (_activePromptLock)
+                        {
+                            _activePromptRequestId = reqId;
+                            _activePromptSessionId = curSid;
+                            _activePromptCancelRequested = false;
+                            _activePromptCancelFallbackCts = fallbackCts;
+                        }
+                    });
+                Dictionary<string, object> response;
+                try { response = await send().ConfigureAwait(false); }
+                catch (InvalidOperationException ex) when (hasImages && SupportsImages && IsImageRejection(ex.Message))
+                {
+                    lock (_activePromptLock)
+                    {
+                        if (_activePromptCancelRequested) throw new OperationCanceledException();
+                    }
+                    SupportsImages = false;
+                    blocks.RemoveRange(blocks.Count - images.Count, images.Count);
+                    AcpPromptBuilder.AppendImages(blocks, images, false);
+                    Log("info", "Agent 拒绝图片内容，改用本地附图路径。");
+                    response = await send().ConfigureAwait(false);
+                }
+
+                lock (_activePromptLock)
+                {
+                    cancelRequestedSnapshot = _activePromptCancelRequested;
+                }
+
+                string stopReason = JsonHelper.GetString(response, "stopReason", "");
+                if (cancelRequestedSnapshot && !string.Equals(stopReason, "cancelled", StringComparison.OrdinalIgnoreCase))
+                {
+                    response["stopReason"] = "cancelled";
+                    stopReason = "cancelled";
+                }
+                if (string.Equals(stopReason, "cancelled", StringComparison.OrdinalIgnoreCase))
+                {
+                    LastTurnWasCancelled = true;
+                    failure = "cancelled";
+                }
+                return response;
+            }
+            catch (OperationCanceledException)
+            {
+                LastTurnWasCancelled = true;
+                failure = "cancelled";
+                throw;
+            }
+            catch (Exception ex)
+            {
+                failure = ex.Message;
+                throw;
+            }
+            finally
+            {
+                lock (_activePromptLock)
+                {
+                    if (ReferenceEquals(_activePromptCancelFallbackCts, fallbackCts))
+                    {
+                        _activePromptRequestId = null;
+                        _activePromptSessionId = null;
+                        _activePromptCancelRequested = false;
+                        _activePromptCancelFallbackCts = null;
+                    }
+                }
+                try { fallbackCts.Cancel(); fallbackCts.Dispose(); } catch { }
+                _usageTurns.TryRemove(curSid, out _);
+                turn.End(failure);
+            }
+        }
+
+        public int CancelAllPendingPermissions()
+        {
+            int count = 0;
+            foreach (var kv in _pendingPermissions)
+            {
+                if (_pendingPermissions.ContainsKey(kv.Key))
+                {
+                    ResolvePermissionRequest(kv.Key, null, true);
+                    count++;
+                }
+            }
+            return count;
         }
 
         public void CancelCurrentTurn()
         {
             if (!IsConnected) return;
+
+            string reqId;
+            string sid;
+            CancellationTokenSource fallbackCts;
+            lock (_activePromptLock)
+            {
+                _activePromptCancelRequested = true;
+                reqId = _activePromptRequestId;
+                sid = _activePromptSessionId ?? SessionId;
+                fallbackCts = _activePromptCancelFallbackCts;
+            }
+
+            // Immediately unblock any pending tool-permission cards with cancelled outcome
+            // so the CLI agent never deadlocks waiting for user approval.
+            int cancelledPerms = CancelAllPendingPermissions();
+            if (cancelledPerms > 0)
+            {
+                Log("info", $"已自动取消 {cancelledPerms} 个挂起的权限审批请求以响应回合中断。");
+            }
+
             SendNotification("session/cancel", new Dictionary<string, object>
             {
-                ["sessionId"] = SessionId
+                ["sessionId"] = sid
             });
             Log("info", "已发送 session/cancel 取消当前轮次。");
+
+            // Graceful fallback timer: only if an external CLI completely ignores session/cancel,
+            // settle the pending prompt TCS as cancelled without killing the healthy persistent CLI process.
+            if (!string.IsNullOrEmpty(reqId) && fallbackCts != null && !fallbackCts.IsCancellationRequested)
+            {
+                string capturedReqId = reqId;
+                CancellationToken token = fallbackCts.Token;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(CancelFallbackTimeoutMs, token).ConfigureAwait(false);
+                        if (_pendingRequests.TryRemove(capturedReqId, out var pendingTcs))
+                        {
+                            Log("warn", $"外部 ACP CLI 在 {CancelFallbackTimeoutMs}ms 内未回应 session/cancel，已在客户端侧安全收束当前回合（保留 CLI 进程）。");
+                            pendingTcs.TrySetResult(new Dictionary<string, object>
+                            {
+                                ["stopReason"] = "cancelled",
+                                ["cancelledByTimeout"] = true
+                            });
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Normal path: CLI responded to session/cancel before fallback elapsed
+                    }
+                });
+            }
         }
 
         public async Task SetSessionModeAsync(string modeId)
@@ -455,11 +626,23 @@ namespace SolidWorksAcpAddin.Acp
             }
         }
 
+        private static bool IsImageRejection(string message)
+        {
+            string lower = message.ToLowerInvariant();
+            // Invalid params can be the only feedback from a text-only ACP schema.
+            if (lower.StartsWith("acp error (-32602):")) return true;
+            return lower.StartsWith("acp error") &&
+                (lower.Contains("image") || lower.Contains("vision") || lower.Contains("图片")) &&
+                (lower.Contains("support") || lower.Contains("invalid") || lower.Contains("unknown") ||
+                 lower.Contains("not allowed") || lower.Contains("reject") || lower.Contains("不支持"));
+        }
+
         private async Task<Dictionary<string, object>> SendRequestAsync(
             string method,
             Dictionary<string, object> parameters,
             int timeoutMs,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action<string> onRegistered = null)
         {
             if (_process == null || _process.HasExited)
             {
@@ -470,6 +653,7 @@ namespace SolidWorksAcpAddin.Acp
             string idKey = Convert.ToString(id);
             var tcs = new TaskCompletionSource<Dictionary<string, object>>(TaskCreationOptions.RunContinuationsAsynchronously);
             _pendingRequests[idKey] = tcs;
+            onRegistered?.Invoke(idKey);
 
             var payload = new Dictionary<string, object>
             {
@@ -535,7 +719,8 @@ namespace SolidWorksAcpAddin.Acp
         private void WriteJsonLine(Dictionary<string, object> message)
         {
             string line = JsonHelper.Serialize(message);
-            Log("rpc-out", line);
+            Log("rpc-out", line.Contains("\"type\":\"image\"")
+                ? "ACP image request (payload omitted)" : line);
             lock (_writeLock)
             {
                 if (_stdinWriter != null && _process != null && !_process.HasExited)
@@ -654,7 +839,12 @@ namespace SolidWorksAcpAddin.Acp
         {
             if (string.Equals(method, "session/update", StringComparison.Ordinal))
             {
-                if (_suppressSessionUpdates) return;
+                // Command capabilities are current state, not replayed conversation content.
+                if (_suppressSessionUpdates && JsonHelper.GetString(JsonHelper.GetDict(notifParams, "update"),
+                    "sessionUpdate", "") != "available_commands_update") return;
+                var sid = JsonHelper.GetString(notifParams, "sessionId", SessionId);
+                if (sid != null && _usageTurns.TryGetValue(sid, out var turn))
+                    turn.Update(JsonHelper.GetDict(notifParams, "update"));
                 SessionUpdated?.Invoke(notifParams);
             }
             else
@@ -930,7 +1120,7 @@ namespace SolidWorksAcpAddin.Acp
             DiagnosticLogged?.Invoke(category, text);
         }
 
-        private static string ResolveWorkingDirectory(string preferred)
+        internal static string ResolveWorkingDirectory(string preferred)
         {
             if (!string.IsNullOrWhiteSpace(preferred) && Directory.Exists(preferred))
             {
@@ -1103,6 +1293,9 @@ namespace SolidWorksAcpAddin.Acp
             executablePart = trimmed;
         }
 
+        private static readonly Dictionary<string, (DateTime expires, string path)> Executables =
+            new Dictionary<string, (DateTime, string)>(StringComparer.OrdinalIgnoreCase);
+
         private static string ResolveExecutableOnPath(string command)
         {
             // Normalize friendly aliases for Google Antigravity CLI -> `agy`
@@ -1125,6 +1318,26 @@ namespace SolidWorksAcpAddin.Acp
             }
 
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            string key = command + "\0" + Environment.CurrentDirectory + "\0" + pathEnv;
+            lock (Executables)
+            {
+                if (Executables.TryGetValue(key, out var hit) && hit.expires > DateTime.UtcNow && File.Exists(hit.path))
+                    return hit.path;
+            }
+            string resolved = SearchPath(command, pathEnv);
+            if (Path.IsPathRooted(resolved))
+            {
+                lock (Executables)
+                {
+                    if (Executables.Count >= 32) Executables.Clear();
+                    Executables[key] = (DateTime.UtcNow.AddSeconds(30), resolved);
+                }
+            }
+            return resolved;
+        }
+
+        private static string SearchPath(string command, string pathEnv)
+        {
             string[] dirs = pathEnv.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
             bool hasExt = Path.HasExtension(command);
             string[] exts = hasExt ? new[] { "" } : new[] { ".exe", ".cmd", ".bat", "" };

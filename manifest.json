@@ -1,0 +1,7 @@
+{
+  "name": "SolidWorksAcpAddin",
+  "version": "1.0.6.0",
+  "platform": "win-x64",
+  "skill": "solidworks-acp-ops",
+  "cliActions": ["run_macro_checked"]
+}

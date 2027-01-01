@@ -14,13 +14,18 @@
     isLocalFileUrl,
     normalizeLocalPath,
     getFilenameFromPath,
-    buildImageCardHtml
+    buildImageCardHtml, buildImageGridHtml
   } = window.AcpMarkdown;
 
   const GROUP_COLORS = ['#22c55e', '#3b82f6', '#f59e0b', '#a855f7', '#06b6d4', '#ec4899'];
   const THOUGHT_CN = { low: '低', medium: '中', high: '高', xhigh: '超高', extra: '超高' };
   const SCROLL_BOTTOM_THRESHOLD = 48;
   const IMAGE_CACHE_MAX = 60;
+  const BUSY_SEND_MODE_KEY = 'swAcp.busySendMode';
+  const BUSY_MODE_TOOLTIPS = {
+    queue: '运行中发送模式：队列模式（当前回合结束后自动依次发送；点击切换为打断模式，Alt+Enter 临时反选）',
+    interrupt: '运行中发送模式：打断模式（立即中断当前回合并发送新消息；点击切换为队列模式，Alt+Enter 临时反选）'
+  };
 
   const imageCache = new Map();        // normalizedPathLower -> { dataUrl, sizeBytes, resolvedPath }
   const imageErrorCache = new Map();   // normalizedPathLower -> error string
@@ -40,6 +45,12 @@
     connected: false,
     connecting: false,
     busy: false,
+    busySendMode: 'queue',
+    promptQueues: {},
+    queuePausedByConv: {},
+    pendingInterrupt: null,
+    awaitingCancelForInterrupt: false,
+    queueSeq: 0,
     lastConnInfo: null,
     sessionModes: null,
     sessionModels: null,
@@ -74,7 +85,9 @@
   hydrateIcons(document);
 
   // Wire active selection / document entity names into markdown.js so inline `code` only highlights real CAD entities
+  let entitySelection, entityNames;
   setKnownEntitiesProvider(() => {
+    if (entityNames && entitySelection === state.selection) return entityNames;
     const names = new Set();
     const sel = state.selection || {};
     if (sel.documentTitle) {
@@ -98,6 +111,8 @@
         }
       });
     }
+    entitySelection = state.selection;
+    entityNames = names;
     return names;
   });
 
@@ -327,6 +342,10 @@
       return k === clickedKey;
     }));
 
+    showLightbox(items, startIdx);
+  }
+
+  function showLightbox(items, startIdx) {
     lightboxState.items = items;
     lightboxState.index = startIdx;
     lightboxState.zoomScale = 1;
@@ -381,7 +400,7 @@
     const item = items[lightboxState.index] || items[0];
 
     el('lightboxCaption').textContent = item.name || getFilenameFromPath(item.src);
-    el('lightboxCaption').title = item.src || '';
+    el('lightboxCaption').title = item.src.startsWith('data:') ? item.name : item.src;
     const counter = el('lightboxCounter');
     counter.textContent = `${lightboxState.index + 1} / ${items.length}`;
     counter.style.display = items.length > 1 ? 'inline-block' : 'none';
@@ -534,10 +553,63 @@
     updateScrollBottomButton();
   }
 
+  const choices = window.AcpChoices;
+  let turnHasChoices = false;
+
+  function answerChoice(text, send, settle) {
+    if (!send) {
+      const input = el('promptInput');
+      input.value = text;
+      input.focus();
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    if (!state.connected || state.busy) {
+      showToast(state.busy ? '请等待当前回复完成' : '请先连接 Agent');
+      return;
+    }
+    settle();
+    sendPrompt(text);
+  }
+
+  function renderAssistant(node, entry, streaming) {
+    let count = 0;
+    node.innerHTML = renderRichContent(entry.text || '', (body, closed) => {
+      if (!closed) return '<small>正在接收方案…</small>';
+      const model = choices.parse(body);
+      if (!model) return '<small>无法解析方案，请让 Agent 重新提供选项。</small>';
+      if (!entry.choices) entry.choices = [];
+      if (!entry.choices[count]) entry.choices.push(model);
+      count++;
+      return '';
+    });
+    if (entry.choices?.length) {
+      if (streaming) turnHasChoices = true;
+      // Streaming replaces only the prose. Preserve focus and edits on existing cards.
+      const mounted = node.parentNode.querySelectorAll('.choice-card').length;
+      entry.choices.slice(mounted).forEach(model => choices.mount(node.parentNode, model, answerChoice));
+    }
+  }
+
+  function finishChoices() {
+    if (state.assistantRenderRaf !== null) {
+      cancelAnimationFrame(state.assistantRenderRaf);
+      flushAssistantRender();
+    }
+    const entry = state.activeAssistantEntry;
+    if (turnHasChoices || !entry) return;
+    const model = choices.proposal(entry.text);
+    if (model) {
+      entry.choices = [model];
+      choices.mount(state.activeAssistantEl.parentNode, model, answerChoice);
+      scrollToBottom(false);
+    }
+  }
+
   function flushAssistantRender() {
     state.assistantRenderRaf = null;
     if (state.activeAssistantEl) {
-      state.activeAssistantEl.innerHTML = renderRichContent(state.activeAssistantText);
+      renderAssistant(state.activeAssistantEl, state.activeAssistantEntry, true);
       hydrateChatImages(state.activeAssistantEl);
       updateContextUsageGauge();
       scrollToBottom(false);
@@ -564,6 +636,7 @@
       flushAssistantRender();
     }
     finalizeActiveProcessGroup();
+    turnHasChoices = false;
     state.activeAssistantEl = null;
     state.activeAssistantText = '';
     state.activeAssistantEntry = null;
@@ -622,13 +695,16 @@
 
   function scheduleSaveConversation(immediate) {
     if (!state.activeConv || !state.activeConv.id) return;
+    const conversation = state.activeConv;
     clearTimeout(state.saveTimer);
+    state.saveTimer = null;
     if (immediate) {
       host({ type: 'save_conversation_snapshot', conversation: state.activeConv });
     } else {
       state.saveTimer = setTimeout(() => {
-        host({ type: 'save_conversation_snapshot', conversation: state.activeConv });
-      }, 1200);
+        state.saveTimer = null;
+        host({ type: 'save_conversation_snapshot', conversation });
+      }, state.busy ? 5000 : 1200);
     }
   }
 
@@ -790,6 +866,7 @@
   }
 
   function closeAllComposerPopovers(exceptId) {
+    closeCompletion();
     closeTabContextMenu();
     Object.keys(POPOVER_BUTTON_MAP).forEach(pid => {
       if (pid !== exceptId) {
@@ -860,16 +937,31 @@
     updateContextUsageGauge();
   }
 
+  const tokenCache = new WeakMap();
+  function cachedTokens(obj, text, thought) {
+    const old = tokenCache.get(obj);
+    if (old && old.text === text && old.thought === thought) return old.count;
+    const count = estimateTextTokens(text) + estimateTextTokens(thought);
+    tokenCache.set(obj, { text, thought, count });
+    return count;
+  }
+
   function updateContextUsageGauge() {
     const maxTokens = Math.max(1000, inferModelContextWindowLimit());
     const entries = (state.activeConv && Array.isArray(state.activeConv.entries)) ? state.activeConv.entries : [];
     let histTokens = entries.length > 0 ? 320 : 0;
-    entries.forEach(e => {
+    if (!(Number(state.activeConv?.contextNativeUsed) > 0)) entries.forEach(e => {
       if (!e) return;
-      if (e.text) histTokens += estimateTextTokens(e.text);
-      if (e.thoughtText) histTokens += estimateTextTokens(e.thoughtText);
+      histTokens += cachedTokens(e, e.text, e.thoughtText);
       if (Array.isArray(e.tools)) {
-        e.tools.forEach(t => { histTokens += estimateTextTokens((t.title || '') + '\n' + (t.body || '')); });
+        e.tools.forEach(t => {
+          const old = tokenCache.get(t);
+          if (!old || old.title !== t.title || old.body !== t.body) {
+            tokenCache.set(t, { title: t.title, body: t.body,
+              count: estimateTextTokens((t.title || '') + '\n' + (t.body || '')) });
+          }
+          histTokens += tokenCache.get(t).count;
+        });
       }
     });
 
@@ -1149,11 +1241,192 @@
     }
   }
 
+  function normalizeBusySendMode(mode) {
+    return String(mode || '').toLowerCase() === 'interrupt' ? 'interrupt' : 'queue';
+  }
+
+  function getStoredBusySendMode() {
+    try {
+      const saved = window.localStorage ? window.localStorage.getItem(BUSY_SEND_MODE_KEY) : null;
+      return saved ? normalizeBusySendMode(saved) : 'queue';
+    } catch (_) {
+      return 'queue';
+    }
+  }
+
+  function getActiveConvKey() {
+    return (state.activeConv && state.activeConv.id) ? String(state.activeConv.id) : '__default__';
+  }
+
+  function getQueueForConv(convKey) {
+    const key = convKey || getActiveConvKey();
+    if (!Array.isArray(state.promptQueues[key])) state.promptQueues[key] = [];
+    return state.promptQueues[key];
+  }
+
+  function hasComposerContent() {
+    const box = el('promptInput');
+    if (box && box.value.trim().length > 0) return true;
+    return webLinks.length > 0 || composerImages.length > 0;
+  }
+
+  function updateComposerActionButtons() {
+    const sendBtn = el('btnSend');
+    const cancelBtn = el('btnCancel');
+    const box = el('promptInput');
+    if (box) box.disabled = false;
+
+    const isBusy = !!state.busy;
+    const mode = normalizeBusySendMode(state.busySendMode);
+    if (cancelBtn) cancelBtn.style.display = isBusy ? 'inline-flex' : 'none';
+    if (sendBtn) {
+      sendBtn.classList.remove('mode-queue', 'mode-interrupt');
+      if (isBusy) {
+        const ready = state.connected && hasComposerContent();
+        sendBtn.style.display = 'inline-flex';
+        sendBtn.disabled = !ready;
+        sendBtn.classList.add(mode === 'interrupt' ? 'mode-interrupt' : 'mode-queue');
+        sendBtn.title = mode === 'interrupt'
+          ? '打断并立即发送 (Enter) · Alt+Enter 加入队列'
+          : '加入待发队列 (Enter) · Alt+Enter 立即打断发送';
+        sendBtn.setAttribute('aria-label', mode === 'interrupt' ? '打断并发送' : '加入待发队列');
+      } else {
+        sendBtn.style.display = 'inline-flex';
+        sendBtn.disabled = !state.connected;
+        sendBtn.title = '发送 (Enter)';
+        sendBtn.setAttribute('aria-label', '发送消息');
+      }
+    }
+  }
+
+  function applyBusySendMode(mode, persist) {
+    const normalized = normalizeBusySendMode(mode);
+    state.busySendMode = normalized;
+    const pill = el('btnBusySendMode');
+    if (pill) {
+      pill.classList.remove('mode-queue', 'mode-interrupt');
+      pill.classList.add(normalized === 'interrupt' ? 'mode-interrupt' : 'mode-queue');
+      pill.title = BUSY_MODE_TOOLTIPS[normalized];
+      const lbl = el('busySendModeLabel');
+      if (lbl) lbl.textContent = normalized === 'interrupt' ? '打断' : '队列';
+      const ic = el('busySendModeIcon');
+      if (ic) ic.innerHTML = icon(normalized === 'interrupt' ? 'zap' : 'queue', 12);
+    }
+    const sel = el('cfgBusySendMode');
+    if (sel && sel.value !== normalized) sel.value = normalized;
+    if (state.settings) state.settings.busySendMode = normalized;
+    updateComposerActionButtons();
+    if (persist) {
+      try { if (window.localStorage) window.localStorage.setItem(BUSY_SEND_MODE_KEY, normalized); } catch (_) {}
+      host({ type: 'set_busy_send_mode', mode: normalized });
+    }
+  }
+
+  function renderPromptQueueBar() {
+    const bar = el('promptQueueBar');
+    const list = el('promptQueueList');
+    const title = el('promptQueueTitle');
+    const pausedBadge = el('promptQueuePausedBadge');
+    const clearBtn = el('btnClearQueue');
+    if (!bar || !list) return;
+
+    const convKey = getActiveConvKey();
+    const queue = getQueueForConv(convKey);
+    if (queue.length === 0) {
+      bar.hidden = true;
+      list.replaceChildren();
+      if (pausedBadge) pausedBadge.hidden = true;
+      if (clearBtn) clearBtn.hidden = true;
+      return;
+    }
+
+    bar.hidden = false;
+    if (title) title.textContent = `待发队列 (${queue.length})`;
+    if (pausedBadge) pausedBadge.hidden = !state.queuePausedByConv[convKey];
+    if (clearBtn) clearBtn.hidden = queue.length <= 1;
+
+    list.replaceChildren();
+    queue.forEach((item, idx) => {
+      const row = document.createElement('div');
+      row.className = 'prompt-queue-item';
+      row.setAttribute('data-queue-id', item.id);
+
+      const attachCount = (item.mentionedItems ? item.mentionedItems.length : 0) +
+        (item.webLinks ? item.webLinks.length : 0) +
+        (item.skillReferences ? item.skillReferences.length : 0);
+      const preview = (item.text || '').replace(/\s+/g, ' ').trim() || '[仅附件]';
+
+      row.innerHTML =
+        `<span class="pq-index">#${idx + 1}</span>` +
+        `<span class="pq-text" title="${escapeHtml(item.text || '')}">${escapeHtml(preview)}</span>` +
+        (attachCount > 0 ? `<span class="pq-meta">${attachCount} 附件</span>` : '') +
+        (item.images.length ? `<span class="pq-meta pq-images">${icon('image', 12)} ${item.images.length}</span>` : '') +
+        `<span class="pq-actions">` +
+          `<button type="button" class="pq-btn pq-btn-interrupt" data-pq-act="interrupt" title="立即打断当前回合并发送" aria-label="立即打断发送">${icon('zap', 12)}</button>` +
+          `<button type="button" class="pq-btn" data-pq-act="edit" title="移回输入框编辑" aria-label="移回输入框编辑">${icon('edit', 12)}</button>` +
+          `<button type="button" class="pq-btn pq-btn-danger" data-pq-act="remove" title="从队列删除" aria-label="从队列删除">${icon('close', 12)}</button>` +
+        `</span>`;
+
+      row.querySelector('[data-pq-act="interrupt"]').addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const q = getQueueForConv(convKey);
+        const pos = q.findIndex(x => x.id === item.id);
+        if (pos < 0) return;
+        const [picked] = q.splice(pos, 1);
+        renderPromptQueueBar();
+        if (state.busy) {
+          triggerInterruptSend(picked, convKey);
+        } else {
+          state.queuePausedByConv[convKey] = false;
+          dispatchPromptItem(picked, convKey === '__default__' ? '' : convKey);
+        }
+      });
+
+      row.querySelector('[data-pq-act="edit"]').addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (pendingImages || composerImages.length) return showToast('请先发送或移除当前附图');
+        const q = getQueueForConv(convKey);
+        const pos = q.findIndex(x => x.id === item.id);
+        if (pos < 0) return;
+        const [picked] = q.splice(pos, 1);
+        restoreQueuedItemToComposer(picked);
+        renderPromptQueueBar();
+      });
+
+      row.querySelector('[data-pq-act="remove"]').addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const q = getQueueForConv(convKey);
+        const pos = q.findIndex(x => x.id === item.id);
+        if (pos < 0) return;
+        q.splice(pos, 1);
+        if (q.length === 0) state.queuePausedByConv[convKey] = false;
+        renderPromptQueueBar();
+      });
+
+      list.appendChild(row);
+    });
+  }
+
+  function restoreQueuedItemToComposer(item) {
+    if (!item) return;
+    const box = el('promptInput');
+    box.value = item.rawText != null ? item.rawText : (item.text || '');
+    composerImages = item.images.slice();
+    renderComposerImages();
+    references = Array.isArray(item.rawReferences)
+      ? item.rawReferences.map(r => ({ ...r }))
+      : [];
+    webLinks = Array.isArray(item.rawWebLinks)
+      ? item.rawWebLinks.map(w => ({ ...w }))
+      : (Array.isArray(item.webLinks) ? item.webLinks.map(w => ({ ...w })) : []);
+    syncReferences();
+    updateComposerActionButtons();
+    box.focus();
+  }
+
   function setBusy(isBusy, label) {
     state.busy = isBusy;
-    el('btnSend').disabled = !state.connected || isBusy;
-    el('btnSend').style.display = isBusy ? 'none' : 'inline-flex';
-    el('btnCancel').style.display = isBusy ? 'inline-flex' : 'none';
+    updateComposerActionButtons();
     el('btnNewSession').disabled = isBusy;
     el('turnStateText').textContent = label || (isBusy ? 'CLI Agent 正在处理...' : '就绪');
     updateContextUsageGauge();
@@ -1557,19 +1830,17 @@
     items.forEach((item, idx) => {
       const chip = document.createElement('div');
       chip.className = 'chip';
-      let dimBadge = '';
-      const g = item.geometry || {};
-      if (g.diameterMm) dimBadge = ` · Ø${Number(g.diameterMm.toFixed(2))}mm`;
-      else if (item.dimensions && item.dimensions.length > 0) dimBadge = ` · ${item.dimensions.length}尺寸`;
-      else if (g.lengthMm) dimBadge = ` · L=${Number(g.lengthMm.toFixed(2))}mm`;
-      else if (g.boundingBox && g.boundingBox.sizeMm) {
-        const sz = g.boundingBox.sizeMm;
-        dimBadge = ` · ${Number(sz.dx.toFixed(1))}×${Number(sz.dy.toFixed(1))}×${Number(sz.dz.toFixed(1))}mm`;
-      }
+      const summary = geometryLabel(item);
+      const dimBadge = summary ? ' · ' + summary : '';
       chip.innerHTML =
         `<span class="chip-kind">${escapeHtml(item.kind || 'Item')}</span>` +
         `<span class="chip-name">${escapeHtml(item.name || ('#' + (idx + 1)))}${escapeHtml(dimBadge)}</span>` +
+        `<button class="chip-mention" aria-label="引用第 ${idx + 1} 项" title="引用到输入框">@</button>` +
         `<span class="chip-remove" data-rm="${idx}" title="移除此项">${icon('close', 11)}</span>`;
+      chip.querySelector('.chip-mention').onclick = ev => {
+        ev.stopPropagation();
+        chooseCompletion({ items: [selectionItem(item, idx)] });
+      };
 
       chip.addEventListener('click', (ev) => {
         const rmTarget = ev.target && ev.target.closest ? ev.target.closest('[data-rm]') : null;
@@ -1670,29 +1941,52 @@
     scrollToBottom(true);
   });
 
-  function appendUserMessage(text, attachedItems, skipRecord) {
+  function appendUserMessage(text, attachedItems, skipRecord, attachedWebLinks, images = []) {
     resetStreamingTurnPointers();
     removeWelcomeCardIfPresent();
     const div = document.createElement('div');
     div.className = 'msg user';
     let badgesHtml = '';
     const cleanBadges = [];
+    const cleanWebLinks = [];
     if (attachedItems && attachedItems.length > 0) {
       attachedItems.forEach(i => cleanBadges.push({ kind: i.kind || 'Item', name: i.name || '' }));
-      badgesHtml = '<div class="msg-badges">' +
-        cleanBadges.map(i => `<span class="msg-badge">@${escapeHtml(i.kind)}: ${escapeHtml(i.name)}</span>`).join('') +
-        '</div>';
     }
-    div.innerHTML = badgesHtml + `<div class="md-content">${renderRichContent(text)}</div>`;
+    if (attachedWebLinks && attachedWebLinks.length > 0) {
+      attachedWebLinks.forEach(w => {
+        if (w && w.url) {
+          cleanWebLinks.push({
+            url: String(w.url),
+            shortName: String(w.shortName || w.title || w.url),
+            title: String(w.title || w.shortName || '')
+          });
+        }
+      });
+    }
+    if (cleanBadges.length > 0 || cleanWebLinks.length > 0) {
+      const itemHtml = cleanBadges.map(i => `<span class="msg-badge">${i.kind === 'Skill' ? '/' : '@' + escapeHtml(kindLabels[i.kind] || i.kind) + ': '}${escapeHtml(i.name)}</span>`).join('');
+      const webHtml = cleanWebLinks.map(w => {
+        const tip = w.title && w.title !== w.shortName ? `${w.title}\n${w.url}` : w.url;
+        return `<button type="button" class="msg-web-pill" data-url="${escapeHtml(w.url)}" title="${escapeHtml(tip)}">${icon('globe', 11)}<span>${escapeHtml(w.shortName)}</span></button>`;
+      }).join('');
+      badgesHtml = '<div class="msg-badges">' + itemHtml + webHtml + '</div>';
+    }
+    div.innerHTML = badgesHtml + `<div class="md-content">${renderRichContent(text)}${buildImageGridHtml(images)}</div>`;
+    div.querySelectorAll('.msg-web-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const targetUrl = btn.getAttribute('data-url');
+        if (targetUrl && /^https?:\/\//i.test(targetUrl)) host({ type: 'open_url', url: targetUrl });
+      });
+    });
     el('chatStream').appendChild(div);
     hydrateChatImages(div);
-    registerTurnTick(div, text);
+    registerTurnTick(div, text || (cleanWebLinks[0] ? cleanWebLinks[0].shortName : ''));
 
     if (!skipRecord && state.activeConv) {
       if (!Array.isArray(state.activeConv.entries)) state.activeConv.entries = [];
-      state.activeConv.entries.push({ kind: 'user', text, badges: cleanBadges, ts: new Date().toISOString() });
+      state.activeConv.entries.push({ kind: 'user', text, badges: cleanBadges, webLinks: cleanWebLinks, images, ts: new Date().toISOString() });
       if (!state.activeConv.title || state.activeConv.title === '新会话' || state.activeConv.title === 'New Chat') {
-        state.activeConv.title = compactOneLine(text, 32) || 'New Chat';
+        state.activeConv.title = compactOneLine(text || (cleanWebLinks[0] ? cleanWebLinks[0].shortName : ''), 32) || 'New Chat';
         renderObsBottomTabStrip();
       }
       scheduleSaveConversation(true);
@@ -1718,6 +2012,7 @@
   }
 
   function hydrateConversation(convObj) {
+    if (state.saveTimer !== null) scheduleSaveConversation(true);
     resetStreamingTurnPointers();
     state.turns = [];
     state.activeTurnIndex = -1;
@@ -1735,6 +2030,8 @@
     if (!Array.isArray(state.activeConv.entries)) state.activeConv.entries = [];
 
     refreshSessionTabsAndUsage();
+    renderPromptQueueBar();
+    updateComposerActionButtons();
 
     const entries = state.activeConv.entries;
     if (entries.length === 0) {
@@ -1746,7 +2043,7 @@
     entries.forEach((entry, eIdx) => {
       if (!entry || !entry.kind) return;
       if (entry.kind === 'user') {
-        appendUserMessage(entry.text || '', entry.badges || [], true);
+        appendUserMessage(entry.text || '', entry.badges || [], true, entry.webLinks || [], entry.images || []);
       } else if (entry.kind === 'process') {
         const pg = ensureActiveProcessGroup(entry);
         if (entry.hasThought && entry.thoughtText) {
@@ -1779,8 +2076,11 @@
       } else if (entry.kind === 'assistant') {
         const div = document.createElement('div');
         div.className = 'msg assistant';
-        div.innerHTML = `<div class="md-content">${renderRichContent(entry.text || '')}</div>`;
+        div.innerHTML = '<div class="md-content"></div>';
+        renderAssistant(div.firstChild, entry, false);
         stream.appendChild(div);
+      } else if (entry.kind === 'choice') {
+        choices.mount(stream, entry.model, answerChoice);
       } else if (entry.kind === 'plan' && Array.isArray(entry.entries)) {
         const div = document.createElement('div');
         div.className = 'plan-card';
@@ -1826,6 +2126,12 @@
     if (!params || !params.update) return;
     const u = params.update;
     const kind = u.sessionUpdate;
+    if (kind === 'available_commands_update') {
+      commands = (u.availableCommands || []).filter(c => c && typeof c.name === 'string')
+        .map(c => ({ ...c, kind: 'command', sessionId: params.sessionId }));
+      if (completion?.menu.id === 'slashPopover') showCompletion();
+      return;
+    }
 
     if (kind === 'agent_message_chunk') {
       const nativeImg = u.content && u.content.type === 'image' ? extractNativeImageItem(u.content) : null;
@@ -1920,6 +2226,13 @@
         if (u.content !== undefined) cardObj.content = u.content;
       }
 
+      const question = !cardObj.choice && choices.parse(u.rawInput);
+      if (question) {
+        turnHasChoices = true;
+        cardObj.choice = question;
+        state.activeConv.entries.push({ kind: 'choice', model: question });
+        choices.mount(el('chatStream'), question, answerChoice);
+      }
       const singleLineTitle = compactOneLine(cardObj.title, 120);
       const titleWrap = cardObj.root.querySelector('.tc-title');
       const titleTxt = cardObj.root.querySelector('.tc-title-text');
@@ -2097,6 +2410,8 @@
     el('cfgAutoConnect').checked = state.settings.autoConnectLastCli !== false;
     el('cfgAutoSwitchByPart').checked = state.settings.autoSwitchSessionByPart !== false;
     el('cfgThemeMode').value = state.settings.themeMode || 'dark';
+    const busySel = el('cfgBusySendMode');
+    if (busySel) busySel.value = normalizeBusySendMode(state.busySendMode);
     el('settingsDrawer').classList.add('open');
   }
 
@@ -2277,6 +2592,10 @@
           return;
         }
         state.pendingConfirmKey = '';
+        if (state.activeConv?.id === c.id) {
+          clearTimeout(state.saveTimer);
+          state.saveTimer = null;
+        }
         host({ type: 'delete_conversation', conversationId: c.id });
       });
 
@@ -2293,6 +2612,7 @@
   // Wire UI Events
   el('profileSelect').addEventListener('change', (e) => {
     if (!state.settings) return;
+    resetProfileCompletions(e.target.value);
     state.settings.activeProfileId = e.target.value;
     host({ type: 'save_settings', settings: state.settings });
     if (state.connected && !state.busy) {
@@ -2374,7 +2694,522 @@
     const curScope = getActiveSwDocScope();
     startNewConversationForScope(curScope.title === '全局未绑定文档' ? '' : curScope.title, curScope.path, '');
   });
-  el('promptInput').addEventListener('input', updateContextUsageGauge);
+  const promptBox = el('promptInput');
+  const kindLabels = { Face: '面', Edge: '边线', Feature: '特征', Component: '零部件',
+    Dimension: '尺寸', Sketch: '草图', Vertex: '顶点', Document: '文档', Entity: '实体' };
+  const quickActions = [
+    { name: 'new', description: '新建会话', run: () => el('btnNewSession').click() },
+    { name: 'capture', description: '抓取当前选中', run: () => host({ type: 'capture_selection' }) },
+    { name: 'refresh-skills', description: '刷新技能列表', run: () => host({ type: 'request_agent_skills' }) }
+  ];
+  let completion = null, references = [], webLinks = [], skills = [], commands = [];
+
+  const WEB_URL_RE = /https?:\/\/[^\s<>"'()[\]{}，。！？、；：（）【】《》]+/gi;
+  const WEB_DOMAIN_LABELS = {
+    'github.com': 'GitHub',
+    'feishu.cn': '飞书',
+    'larksuite.com': 'Lark',
+    'solidworks.com': 'SolidWorks',
+    'szlcsc.com': '立创商城',
+    'traceparts.com': 'TraceParts',
+    'misumi-ec.com': '米思米',
+    'misumi.com.cn': '米思米',
+    'misumi.co.jp': '米思米',
+    'docs.microsoft.com': 'Microsoft',
+    'learn.microsoft.com': 'Microsoft',
+    'stackoverflow.com': 'StackOverflow',
+    'zhihu.com': '知乎',
+    'bilibili.com': 'B站',
+    'youtube.com': 'YouTube',
+    'youtu.be': 'YouTube',
+    'notion.so': 'Notion',
+    'yuque.com': '语雀',
+    'csdn.net': 'CSDN',
+    'juejin.cn': '掘金',
+    'mp.weixin.qq.com': '微信',
+    'mcmaster.com': 'McMaster',
+    'grabcad.com': 'GrabCAD',
+    '3dcontentcentral.com': '3DCC',
+    'arxiv.org': 'arXiv'
+  };
+
+  function truncateWebLabel(text, maxLen) {
+    const limit = maxLen || 26;
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= limit) return clean;
+    return clean.slice(0, limit - 1).trimEnd() + '…';
+  }
+
+  function resolveDomainLabel(host) {
+    const h = String(host || '').toLowerCase().replace(/^www\./, '');
+    if (WEB_DOMAIN_LABELS[h]) return WEB_DOMAIN_LABELS[h];
+    if (h.includes('misumi')) return '米思米';
+    if (h.endsWith('.feishu.cn')) return '飞书';
+    if (h.endsWith('.larksuite.com')) return 'Lark';
+    if (h.endsWith('.github.com') || h.endsWith('.github.io')) return 'GitHub';
+    if (h.endsWith('.solidworks.com')) return 'SolidWorks';
+    if (h.endsWith('.szlcsc.com')) return '立创商城';
+    if (h.endsWith('.traceparts.com')) return 'TraceParts';
+    const parts = h.split('.').filter(Boolean);
+    if (parts.length >= 2) {
+      const root = parts.length >= 3 && ['co', 'com', 'org', 'net', 'gov', 'edu'].includes(parts[parts.length - 2])
+        ? parts[parts.length - 3]
+        : parts[parts.length - 2];
+      return root.charAt(0).toUpperCase() + root.slice(1);
+    }
+    return h || '网页';
+  }
+
+  function abbreviateWebUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const host = u.hostname.toLowerCase().replace(/^www\./, '');
+      const site = resolveDomainLabel(host);
+      const segs = u.pathname.split('/').filter(Boolean).map(s => {
+        try { return decodeURIComponent(s); } catch (_) { return s; }
+      });
+      let slug = '';
+      if (segs.length >= 2 && ['wiki', 'docx', 'docs', 'sheets', 'base', 'file', 'drive'].includes(segs[0].toLowerCase())) {
+        slug = segs[0] + '/' + segs[1];
+      } else if (segs.length > 0) {
+        slug = segs[segs.length - 1].replace(/\.(html?|php|aspx?)$/i, '');
+      }
+      const label = slug ? `${site} · ${slug}` : site;
+      return truncateWebLabel(label, 26);
+    } catch (_) {
+      return truncateWebLabel(String(rawUrl).replace(/^https?:\/\/(www\.)?/i, ''), 26);
+    }
+  }
+
+  function matchWebUrls(text) {
+    const out = [];
+    WEB_URL_RE.lastIndex = 0;
+    let m;
+    while ((m = WEB_URL_RE.exec(text)) !== null) {
+      let url = m[0];
+      while (/[.,;:!?'"`]+$/.test(url)) url = url.slice(0, -1);
+      if (url && /^https?:\/\//i.test(url)) {
+        out.push({ start: m.index, end: m.index + url.length, url });
+      }
+    }
+    return out;
+  }
+
+  function addWebLink(url) {
+    const existing = webLinks.find(w => w.url === url);
+    if (existing) return existing;
+    const shortName = abbreviateWebUrl(url);
+    const entry = { url, shortName, title: '', token: '[' + shortName + ']', upgraded: false };
+    webLinks.push(entry);
+    host({ type: 'resolve_web_title', url });
+    return entry;
+  }
+
+  function removeWebLinkToken(token) {
+    if (!token) return;
+    const val = promptBox.value;
+    const idx = val.indexOf(token);
+    if (idx < 0) return;
+    const end = idx + token.length;
+    promptBox.setRangeText('', idx, end + (val[end] === ' ' ? 1 : 0), 'end');
+  }
+
+  function expandWebLinkToPrompt(entry) {
+    const val = promptBox.value;
+    const idx = entry.token ? val.indexOf(entry.token) : -1;
+    if (idx >= 0) {
+      promptBox.setRangeText(entry.url, idx, idx + entry.token.length, 'end');
+    } else {
+      const start = promptBox.selectionStart;
+      const end = promptBox.selectionEnd;
+      const needSpace = start > 0 && !/\s/.test(val[start - 1]);
+      promptBox.setRangeText((needSpace ? ' ' : '') + entry.url, start, end, 'end');
+    }
+    webLinks = webLinks.filter(w => w !== entry);
+    syncReferences();
+    promptBox.focus();
+  }
+
+  function resetProfileCompletions(id) {
+    if (id === state.settings.activeProfileId) return;
+    skills = [];
+    commands = [];
+    state.lastConnInfo = null;
+    references = references.filter(ref => !ref.skill);
+    syncReferences();
+    closeCompletion();
+  }
+
+  function selectionItem(item, idx) {
+    const { documentTitle, documentPath, documentType, activeConfiguration, capturedAt, measurement } = state.selection;
+    return { documentTitle, documentPath, documentType, activeConfiguration, capturedAt,
+      nativeMeasure: measurement, ...item, name: item.name || '#' + (idx + 1) };
+  }
+
+  function entityKey(item) {
+    return JSON.stringify([item.documentPath || item.documentTitle, item.activeConfiguration,
+      item.persistRef || [item.kind, item.name, item.componentName, item.referencedPath, item.index]]);
+  }
+
+  function geometryLabel(item) {
+    const g = item.geometry || {};
+    if (g.diameterMm) return 'Ø' + Number(g.diameterMm.toFixed(2)) + 'mm';
+    if (g.lengthMm) return 'L=' + Number(g.lengthMm.toFixed(2)) + 'mm';
+    if (item.dimensions?.length) return item.dimensions.length + ' 尺寸';
+    if (g.boundingBox?.sizeMm) {
+      const s = g.boundingBox.sizeMm;
+      return [s.dx, s.dy, s.dz].map(n => Number(Number(n).toFixed(1))).join('×') + 'mm';
+    }
+    return item.featureTypeName || item.referencedPath || item.documentTitle || '';
+  }
+
+  function closeCompletion() {
+    if (!completion) return;
+    completion.menu.hidden = true;
+    completion.menu.replaceChildren();
+    completion = null;
+    promptBox.removeAttribute('aria-activedescendant');
+    promptBox.removeAttribute('aria-controls');
+  }
+
+  function syncReferences() {
+    const bar = el('composerContext');
+    bar.replaceChildren();
+    references = references.filter(ref => {
+      // Exact token boundaries avoid keeping @Face1 attached after editing it to @Face10.
+      let at = promptBox.value.indexOf(ref.token);
+      while (at >= 0) {
+        const end = at + ref.token.length;
+        if ((!at || /[\s\p{P}]/u.test(promptBox.value[at - 1])) &&
+            (end === promptBox.value.length || /[\s，。！？、,;:；：!?)]/.test(promptBox.value[end]))) break;
+        at = promptBox.value.indexOf(ref.token, at + 1);
+      }
+      if (at < 0) return false;
+      const pill = document.createElement('button');
+      pill.className = 'context-pill';
+      const label = ref.skill ? ref.token : (kindLabels[ref.item.kind] || ref.item.kind) + ' ' + ref.item.name;
+      pill.title = ref.skill ? ref.skill.path : [label, geometryLabel(ref.item), ref.item.componentName].filter(Boolean).join(' · ');
+      pill.setAttribute('aria-label', '移除引用 ' + label);
+      pill.innerHTML = icon(ref.skill ? 'wrench' : 'box', 13) + '<span>' + escapeHtml(label) + '</span>' + icon('close', 11);
+      pill.onclick = () => {
+        closeCompletion();
+        const end = at + ref.token.length;
+        promptBox.setRangeText('', at, end + (promptBox.value[end] === ' ' ? 1 : 0), 'end');
+        references = references.filter(r => r !== ref);
+        syncReferences();
+        promptBox.focus();
+      };
+      bar.appendChild(pill);
+      return true;
+    });
+    webLinks.forEach(entry => {
+      const pill = document.createElement('span');
+      pill.className = 'context-pill web-link-pill';
+      pill.title = entry.title && entry.title !== entry.shortName ? `${entry.title}\n${entry.url}` : entry.url;
+      pill.setAttribute('data-url', entry.url);
+      pill.innerHTML = icon('globe', 12) +
+        '<span class="web-link-label">' + escapeHtml(entry.shortName) + '</span>' +
+        '<button type="button" class="pill-mini-btn web-link-expand" title="展开为原始链接" aria-label="展开原始链接">' + icon('externalLink', 10) + '</button>' +
+        '<button type="button" class="pill-mini-btn web-link-remove" title="移除链接" aria-label="移除链接 ' + escapeHtml(entry.shortName) + '">' + icon('close', 10) + '</button>';
+      pill.querySelector('.web-link-expand').onclick = (ev) => {
+        ev.stopPropagation();
+        expandWebLinkToPrompt(entry);
+      };
+      pill.querySelector('.web-link-remove').onclick = (ev) => {
+        ev.stopPropagation();
+        removeWebLinkToken(entry.token);
+        webLinks = webLinks.filter(w => w !== entry);
+        syncReferences();
+        promptBox.focus();
+      };
+      bar.appendChild(pill);
+    });
+    updateContextUsageGauge();
+    updateComposerActionButtons();
+  }
+
+  function chooseCompletion(row) {
+    const start = completion?.start ?? promptBox.selectionStart;
+    const end = completion?.end ?? promptBox.selectionEnd;
+    closeCompletion();
+    let tokens = [];
+    function add(ref) {
+      const previous = references.find(r => r.key === ref.key);
+      if (previous) return;
+      const base = ref.token;
+      for (let i = 2; references.some(r => r.token === ref.token); i++) ref.token = base + '#' + i;
+      references.push(ref);
+      tokens.push(ref.token);
+    }
+    if (row.items) {
+      row.items.forEach(item => add({ item, key: entityKey(item), token: '@' + item.name }));
+    } else if (row.skill) {
+      add({ skill: row.skill, key: row.skill.path, token: '/' + row.skill.name });
+    } else if (!row.run) tokens.push(row.label);
+    const space = start && !/[\s\p{P}]/u.test(promptBox.value[start - 1]) ? ' ' : '';
+    promptBox.setRangeText(tokens.length ? space + tokens.join(' ') + ' ' : '', start, end, 'end');
+    syncReferences();
+    promptBox.focus();
+    if (row.run) row.run();
+  }
+
+  function highlightCompletion(index) {
+    const { rows, menu } = completion;
+    if (!rows.length) return;
+    completion.index = (index + rows.length) % rows.length;
+    const active = rows[completion.index].node;
+    menu.querySelector('[aria-selected="true"]')?.setAttribute('aria-selected', 'false');
+    active.setAttribute('aria-selected', 'true');
+    promptBox.setAttribute('aria-activedescendant', active.id);
+    active.scrollIntoView({ block: 'nearest' });
+  }
+
+  function showCompletion() {
+    const end = promptBox.selectionEnd;
+    const selected = completion?.rows[completion.index]?.label;
+    const match = promptBox.value.slice(0, end).match(/(?:^|[\s\p{P}])(@[^\s@]*)$|(?:^|\s)(\/[^\s/]*)$/u);
+    closeAllComposerPopovers();
+    if (!match || end !== promptBox.selectionStart) return;
+    const token = match[1] || match[2];
+    const query = token.slice(1).toLowerCase();
+    const menu = el(match[1] ? 'mentionPopover' : 'slashPopover');
+    const rows = [];
+    completion = { start: end - token.length, end, menu, rows, index: 0 };
+    function heading(label) {
+      const h = document.createElement('div');
+      h.className = 'completion-heading';
+      h.setAttribute('role', 'presentation');
+      h.textContent = label;
+      menu.appendChild(h);
+    }
+    function option(row) {
+      const node = document.createElement('div');
+      node.id = menu.id + '-' + rows.length;
+      node.className = 'completion-row';
+      node.setAttribute('role', 'option');
+      node.setAttribute('aria-selected', 'false');
+      node.title = row.skill?.path || row.geometry || row.detail || row.label;
+      node.innerHTML = icon(row.icon || 'box', 15) + '<div class="completion-copy"><span>' +
+        escapeHtml(row.label) + '</span><span class="completion-detail">' + escapeHtml(row.detail || '') +
+        '</span></div>' + (row.geometry ? '<span class="chip-kind completion-geometry">' + escapeHtml(row.geometry) + '</span>' : '') +
+        '<span class="chip-kind">' + escapeHtml(row.badge) + '</span>';
+      node.onmousedown = e => e.preventDefault();
+      node.onclick = () => chooseCompletion(row);
+      rows.push({ ...row, node });
+      menu.appendChild(node);
+    }
+    const matches = (...parts) => parts.join(' ').toLowerCase().includes(query);
+    if (match[1]) {
+      const items = (state.selection?.selections || []).map(selectionItem);
+      heading(items.length ? '当前选中 · ' + items.length : '暂无选中对象');
+      if (!items.length) option({ label: '立即抓取当前选中', badge: '抓取', icon: 'target', run: quickActions[1].run });
+      if (items.length > 1 && matches('当前全部选中 all')) {
+        option({ label: '当前全部选中 (' + items.length + ' 项)', items, badge: '全部' });
+      }
+      for (const item of items) {
+        const kind = kindLabels[item.kind] || item.kind || '对象';
+        const summary = geometryLabel(item);
+        if (!matches(item.name, item.kind, kind, summary)) continue;
+        const used = references.some(r => r.key === entityKey(item));
+        option({ label: item.name, items: [item], badge: kind, icon: used ? 'check' : 'box',
+          geometry: summary, detail: used ? '已引用' : item.componentName });
+      }
+      const doc = state.selection?.documentTitle;
+      if (doc && matches(doc, '当前活动文档 document')) {
+        option({ label: '当前活动文档 (' + doc + ')', badge: '文档',
+          items: [selectionItem({ name: doc, kind: 'Document', nativeMeasure: undefined })] });
+      }
+    } else {
+      const agent = state.lastConnInfo?.agentName || el('profileSelect').selectedOptions[0]?.textContent || 'ACP';
+      function group(title, entries, badge, glyph) {
+        const filtered = entries.filter(x => matches(x.name, x.description));
+        if (!filtered.length && badge !== 'Skill') return;
+        heading(title + ' (' + filtered.length + ')');
+        filtered.sort((a, b) => Number(b.name.toLowerCase().startsWith(query)) - Number(a.name.toLowerCase().startsWith(query)));
+        for (const entry of filtered) {
+          option({ label: '/' + entry.name.replace(/^\//, ''), detail: entry.description,
+            icon: glyph, badge: entry.source ? badge + ' · ' + entry.source : badge,
+            skill: badge === 'Skill' ? entry : null, run: badge === '内置' ? entry.run : null });
+        }
+      }
+      group('当前 Agent 可用 Skills · ' + agent, skills, 'Skill', 'wrench');
+      group('ACP 运行时命令', commands, 'ACP', 'terminal');
+      group('快捷操作', quickActions, '内置', 'zap');
+    }
+    if (!rows.length) heading('没有匹配项');
+    menu.hidden = false;
+    promptBox.setAttribute('aria-controls', menu.id);
+    const exact = rows.findIndex(row => row.label.toLowerCase() === token.toLowerCase());
+    const previous = rows.findIndex(row => row.label === selected);
+    highlightCompletion(exact >= 0 ? exact : Math.max(0, previous));
+  }
+
+  const MAX_IMAGES = 6;
+  const imageType = /^image\/(png|jpeg|webp|gif|bmp)$/i;
+  let composerImages = [], pendingImages = 0;
+  let imageWork = Promise.resolve();
+
+  function renderComposerImages() {
+    const strip = el('composerImages');
+    strip.replaceChildren();
+    composerImages.forEach((image, index) => {
+      const card = document.createElement('div');
+      card.className = 'composer-img-card';
+      card.innerHTML = '<button type="button" class="composer-img-preview" aria-label="预览图片"><img alt=""></button>' +
+        '<button type="button" class="composer-img-remove" aria-label="移除图片">' + icon('close', 12) + '</button>';
+      card.title = `${image.name} · ${image.width}×${image.height} · ${Math.ceil(image.sizeBytes / 1024)} KB`;
+      card.querySelector('img').src = image.dataUrl;
+      card.firstElementChild.onclick = () => showLightbox(composerImages.map(i => ({
+        src: i.dataUrl, kind: 'direct', name: i.name
+      })), index);
+      card.lastElementChild.onclick = () => {
+        composerImages.splice(index, 1);
+        renderComposerImages();
+        promptBox.focus();
+      };
+      strip.appendChild(card);
+    });
+    updateComposerActionButtons();
+  }
+
+  function readImage(source) {
+    if (source.path) {
+      return new Promise((resolve, reject) => {
+        const requestId = 'paste_' + (++imageReqSeq);
+        pendingPasteReads.set(requestId, { resolve, reject });
+        host({ type: 'load_local_image', requestId, path: source.path });
+      });
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(source);
+    });
+  }
+
+  const pendingPasteReads = new Map();
+  async function prepareImage(source) {
+    if (source.size > 20 * 1024 * 1024) throw new Error('原图不能超过 20 MB');
+    let dataUrl = await readImage(source);
+    let mimeType = dataUrl.slice(5, dataUrl.indexOf(';')).toLowerCase();
+    if (!imageType.test(mimeType)) throw new Error('不支持的图片格式');
+    const img = new Image();
+    img.src = dataUrl;
+    await img.decode();
+    const scale = Math.min(1, 1920 / Math.max(img.naturalWidth, img.naturalHeight));
+    const width = Math.max(1, Math.round(img.naturalWidth * scale));
+    const height = Math.max(1, Math.round(img.naturalHeight * scale));
+    if (scale < 1 || mimeType === 'image/bmp' || dataUrl.length > 4 * 1024 * 1024 ||
+        (mimeType === 'image/png' && dataUrl.length > 2 * 1024 * 1024)) {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+      dataUrl = canvas.toDataURL('image/png');
+      if (dataUrl.length > 2 * 1024 * 1024) {
+        ctx.globalCompositeOperation = 'destination-over';
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0, 0, width, height);
+        dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      }
+      mimeType = dataUrl.slice(5, dataUrl.indexOf(';'));
+    }
+    const base64Data = dataUrl.split(',')[1];
+    const sizeBytes = base64Data.length * 3 / 4 - (base64Data.endsWith('==') ? 2 : base64Data.endsWith('=') ? 1 : 0);
+    if (!sizeBytes || sizeBytes > 3 * 1024 * 1024) throw new Error('压缩后图片需小于 3 MB');
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+    return { id, name: source.name || '截图', mimeType, dataUrl, base64Data, width, height, sizeBytes };
+  }
+
+  function attachImages(sources) {
+    const available = MAX_IMAGES - composerImages.length - pendingImages;
+    if (sources.length > available) showToast('每轮最多 6 张图片');
+    for (const source of sources.slice(0, Math.max(0, available))) {
+      pendingImages++;
+      imageWork = imageWork.then(async () => {
+        try {
+          const image = await prepareImage(source);
+          composerImages.push(image);
+          renderComposerImages();
+        } catch (err) {
+          showToast('图片读取失败：' + err.message);
+        } finally { pendingImages--; }
+      });
+    }
+    promptBox.focus();
+  }
+
+  function imageFiles(transfer) {
+    const files = Array.from(transfer.files || []).filter(f => imageType.test(f.type));
+    return files.length ? files : Array.from(transfer.items || [])
+      .filter(i => i.kind === 'file' && imageType.test(i.type)).map(i => i.getAsFile()).filter(Boolean);
+  }
+
+  const composerBox = promptBox.closest('.composer-box');
+  composerBox.addEventListener('dragover', e => {
+    if (Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault();
+  });
+  composerBox.addEventListener('drop', e => {
+    const files = imageFiles(e.dataTransfer);
+    if (files.length || e.dataTransfer.files?.length) e.preventDefault();
+    if (files.length) attachImages(files);
+  });
+  el('btnPasteImages').onclick = () => host({ type: 'read_clipboard_image' });
+  promptBox.addEventListener('paste', e => {
+    const raw = e.clipboardData ? (e.clipboardData.getData('text/plain') || '') : '';
+    const path = raw.trim().replace(/^"(.+)"$/, '$1');
+    const localImage = /^[a-z]:[\\/][^\r\n"]+\.(png|jpe?g|gif|webp|bmp)$/i.test(path);
+    if (!raw.trim() || localImage) {
+      const files = e.clipboardData ? imageFiles(e.clipboardData) : [];
+      if (files.length || localImage) {
+        e.preventDefault();
+        attachImages(files.length ? files : [{ path, name: getFilenameFromPath(path) }]);
+      } else if (!e.clipboardData || !e.clipboardData.types?.length || Array.from(e.clipboardData.types).includes('Files')) {
+        host({ type: 'read_clipboard_image' });
+      }
+      return;
+    }
+    if (!raw || !/https?:\/\//i.test(raw)) return;
+    const matches = matchWebUrls(raw);
+    if (!matches.length) return;
+    // Check if clipboard content is purely URL(s) separated by whitespace/newlines
+    let remainder = raw;
+    for (let i = matches.length - 1; i >= 0; i--) {
+      remainder = remainder.slice(0, matches[i].start) + remainder.slice(matches[i].end);
+    }
+    if (remainder.trim() === '') {
+      e.preventDefault();
+      matches.forEach(m => addWebLink(m.url));
+      syncReferences();
+      return;
+    }
+    // Mixed prose + URL(s): extract only long URLs (> 32 chars)
+    const longMatches = matches.filter(m => m.url.length > 32);
+    if (!longMatches.length) return;
+    e.preventDefault();
+    let transformed = raw;
+    for (let i = longMatches.length - 1; i >= 0; i--) {
+      const m = longMatches[i];
+      const entry = addWebLink(m.url);
+      transformed = transformed.slice(0, m.start) + entry.token + transformed.slice(m.end);
+    }
+    const start = promptBox.selectionStart;
+    const end = promptBox.selectionEnd;
+    promptBox.setRangeText(transformed, start, end, 'end');
+    syncReferences();
+  });
+  promptBox.addEventListener('input', e => {
+    syncReferences();
+    if (!e.isComposing) showCompletion();
+  });
+  promptBox.addEventListener('compositionend', showCompletion);
+  promptBox.addEventListener('click', closeCompletion);
+  promptBox.addEventListener('blur', closeCompletion);
+  document.addEventListener('pointerdown', e => {
+    if (completion && e.target !== promptBox && !completion.menu.contains(e.target)) closeCompletion();
+  });
 
   el('btnObsHistory').addEventListener('click', (ev) => {
     ev.stopPropagation();
@@ -2428,33 +3263,214 @@
       closeAllComposerPopovers();
       const box = el('promptInput');
       box.value = b.getAttribute('data-prompt') + (box.value ? '\n' + box.value : '');
+      syncReferences();
       box.focus();
     });
   });
 
-  function sendPrompt() {
-    const text = el('promptInput').value.trim();
-    if (!text || !state.connected || state.busy) return;
-    const attach = el('chkAttachSelection').checked && state.selection && Array.isArray(state.selection.selections) && state.selection.selections.length > 0;
-    const snapshot = attach ? JSON.parse(JSON.stringify(state.selection)) : null;
+  function captureComposerPrompt(choiceText) {
+    const direct = typeof choiceText === 'string';
+    const rawText = direct ? choiceText : el('promptInput').value;
+    const text = direct ? choiceText : rawText.trim();
+    if (!text && (direct || !hasComposerContent())) return null;
+    const images = direct ? [] : composerImages.slice();
 
+    const attach = el('chkAttachSelection').checked && state.selection && Array.isArray(state.selection.selections) && state.selection.selections.length > 0;
+    closeCompletion();
+    syncReferences();
+    const rawReferences = direct ? [] : references.map(r => ({ ...r }));
+    const rawWebLinks = direct ? [] : webLinks.map(w => ({ ...w }));
+    const mentionedItems = direct ? [] : references.filter(r => r.item).map(r => r.item);
+    const skillReferences = direct ? [] : references.filter(r => r.skill).map(({ skill }) => ({ name: skill.name, path: skill.path }));
+    const sentWebLinks = direct ? [] : webLinks.map(w => ({ url: w.url, title: w.title || w.shortName, shortName: w.shortName }));
+    const keys = new Set(mentionedItems.map(entityKey));
+    const remaining = attach ? state.selection.selections.filter((item, idx) => !keys.has(entityKey(selectionItem(item, idx)))) : [];
+    const snapshot = remaining.length ? { ...state.selection, selections: remaining, selectionCount: remaining.length } : null;
+    const displayBadges = [...mentionedItems, ...remaining, ...skillReferences.map(s => ({ kind: 'Skill', name: s.name }))];
+
+    if (!direct || el('promptInput').value === text) {
+      el('promptInput').value = '';
+      if (!direct) {
+        webLinks = [];
+        composerImages = [];
+        renderComposerImages();
+      }
+      syncReferences();
+    }
+
+    return {
+      id: `pq_${++state.queueSeq}_${Date.now()}`,
+      text,
+      rawText,
+      selection: snapshot,
+      mentionedItems,
+      skillReferences,
+      webLinks: sentWebLinks,
+      images,
+      rawReferences,
+      rawWebLinks,
+      displayBadges
+    };
+  }
+
+  function dispatchPromptItem(item, convId) {
+    if (!item) return;
     if (state.activeConv && state.selection && state.selection.documentTitle && !state.activeConv.documentTitle) {
       state.activeConv.documentTitle = state.selection.documentTitle;
       state.activeConv.documentPath = state.selection.documentPath || '';
     }
-
-    appendUserMessage(text, attach ? snapshot.selections : null, false);
-    el('promptInput').value = '';
+    const targetConvId = convId != null ? convId : ((state.activeConv && state.activeConv.id) || '');
+    const refs = item.images.map(image => {
+      const src = 'attachments/' + image.id + '.' + image.mimeType.split('/')[1];
+      putImageCache(cacheKeyForPath(src), image);
+      return { src, kind: 'local', name: image.name };
+    });
+    appendUserMessage(item.text || (refs.length ? '请查看附图' : ''), item.displayBadges || [], false, item.webLinks || [], refs);
     setBusy(true, 'CLI Agent 思考与执行中...');
-    host({ type: 'send_prompt', conversationId: (state.activeConv && state.activeConv.id) || '', text, selection: snapshot });
+    host({
+      type: 'send_prompt',
+      conversationId: targetConvId,
+      text: item.text,
+      ...(refs.length ? { images: item.images.map(({ id, name, mimeType, base64Data }) => ({ id, name, mimeType, data: base64Data })) } : {}),
+      selection: item.selection,
+      mentionedItems: item.mentionedItems || [],
+      skillReferences: item.skillReferences || [],
+      webLinks: item.webLinks || []
+    });
   }
 
-  el('btnSend').addEventListener('click', sendPrompt);
-  el('promptInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { closeAllComposerPopovers(); return; }
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
+  function triggerInterruptSend(item, convKey) {
+    const key = convKey || getActiveConvKey();
+    state.queuePausedByConv[key] = false;
+    state.pendingInterrupt = { convId: key, item };
+    state.awaitingCancelForInterrupt = true;
+    el('turnStateText').textContent = '正在中断当前回合并发送新消息...';
+    renderPromptQueueBar();
+    host({ type: 'cancel_turn' });
+  }
+
+  function handleManualStop() {
+    if (!state.busy) return;
+    const convKey = getActiveConvKey();
+    state.awaitingCancelForInterrupt = false;
+    state.pendingInterrupt = null;
+    if (getQueueForConv(convKey).length > 0) {
+      state.queuePausedByConv[convKey] = true;
+    }
+    renderPromptQueueBar();
+    host({ type: 'cancel_turn' });
+  }
+
+  function settleTurn(cancelled) {
+    const convKey = getActiveConvKey();
+    setBusy(false, cancelled ? '已取消' : '完成');
+
+    if (state.pendingInterrupt && state.connected) {
+      const next = state.pendingInterrupt;
+      state.pendingInterrupt = null;
+      state.awaitingCancelForInterrupt = false;
+      renderPromptQueueBar();
+      dispatchPromptItem(next.item, next.convId === '__default__' ? '' : next.convId);
+      return;
+    }
+    state.pendingInterrupt = null;
+    state.awaitingCancelForInterrupt = false;
+
+    const queue = getQueueForConv(convKey);
+    if (!cancelled && !state.queuePausedByConv[convKey] && state.connected && queue.length > 0) {
+      const next = queue.shift();
+      renderPromptQueueBar();
+      dispatchPromptItem(next, convKey === '__default__' ? '' : convKey);
+      return;
+    }
+
+    if (cancelled && queue.length > 0) {
+      state.queuePausedByConv[convKey] = true;
+    }
+    renderPromptQueueBar();
+  }
+
+  function sendPrompt(choiceText, opts) {
+    const direct = typeof choiceText === 'string';
+    if (!state.connected) return;
+    if (!direct && pendingImages) {
+      // Enter can arrive before FileReader/decode finishes. Never auto-send an edited draft.
+      const work = imageWork, draft = promptBox.value, conv = getActiveConvKey();
+      const expected = composerImages.length + pendingImages;
+      work.then(() => {
+        if (work === imageWork && draft === promptBox.value && conv === getActiveConvKey() &&
+            composerImages.length === expected) sendPrompt(undefined, opts);
+      });
+      return;
+    }
+
+    const item = captureComposerPrompt(choiceText);
+    if (!item) return;
+
+    const convKey = getActiveConvKey();
+    if (!state.busy) {
+      state.queuePausedByConv[convKey] = false;
+      dispatchPromptItem(item, convKey === '__default__' ? '' : convKey);
+      return;
+    }
+
+    const baseMode = normalizeBusySendMode(state.busySendMode);
+    const effectiveMode = (opts && opts.invertMode)
+      ? (baseMode === 'interrupt' ? 'queue' : 'interrupt')
+      : baseMode;
+
+    if (effectiveMode === 'interrupt') {
+      triggerInterruptSend(item, convKey);
+    } else {
+      getQueueForConv(convKey).push(item);
+      renderPromptQueueBar();
+      showToast(`已加入待发队列 (#${getQueueForConv(convKey).length})`);
+    }
+  }
+
+  el('btnBusySendMode').addEventListener('click', () => {
+    const next = normalizeBusySendMode(state.busySendMode) === 'interrupt' ? 'queue' : 'interrupt';
+    applyBusySendMode(next, true);
+    showToast(next === 'interrupt' ? '已切换为打断模式' : '已切换为队列模式');
   });
-  el('btnCancel').addEventListener('click', () => host({ type: 'cancel_turn' }));
+  el('btnClearQueue').addEventListener('click', () => {
+    const convKey = getActiveConvKey();
+    state.promptQueues[convKey] = [];
+    state.queuePausedByConv[convKey] = false;
+    renderPromptQueueBar();
+    showToast('已清空当前会话待发队列');
+  });
+
+  el('btnSend').addEventListener('click', () => sendPrompt());
+  el('promptInput').addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (completion && ['ArrowUp', 'ArrowDown', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
+      e.preventDefault();
+      const { rows, index } = completion;
+      if (e.key === 'Escape') closeCompletion();
+      else if (e.key.startsWith('Arrow')) highlightCompletion(index + (e.key === 'ArrowDown' ? 1 : -1));
+      else if (rows.length) chooseCompletion(rows[index]);
+      else closeCompletion();
+      return;
+    }
+    if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) closeCompletion();
+    if (e.key === 'Escape') {
+      const hadPopover = !!document.querySelector('.up-popover.open, .obs-popover.open, .drawer.open');
+      if (hadPopover) {
+        closeAllComposerPopovers();
+      } else if (state.busy && !lightboxState.isOpen && !el('quickModal').classList.contains('open')) {
+        e.preventDefault();
+        handleManualStop();
+      }
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      const invertMode = state.busy && (e.altKey || (e.ctrlKey && e.shiftKey));
+      sendPrompt(undefined, { invertMode });
+    }
+  });
+  el('btnCancel').addEventListener('click', handleManualStop);
 
   el('btnSettings').addEventListener('click', openSettings);
   el('btnCloseSettings').addEventListener('click', () => el('settingsDrawer').classList.remove('open'));
@@ -2490,6 +3506,7 @@
       p.env = envObj;
     }
 
+    resetProfileCompletions(pid);
     state.settings.activeProfileId = pid;
     state.settings.workingDirectory = el('cfgCwd').value.trim();
     state.settings.mcpServersJson = mcpRaw || '{\n  "mcpServers": {}\n}';
@@ -2498,8 +3515,12 @@
     state.settings.autoConnectLastCli = el('cfgAutoConnect').checked;
     state.settings.autoSwitchSessionByPart = el('cfgAutoSwitchByPart').checked;
     state.settings.themeMode = el('cfgThemeMode').value || 'dark';
+    const nextBusyMode = el('cfgBusySendMode') ? el('cfgBusySendMode').value : state.busySendMode;
+    state.settings.busySendMode = normalizeBusySendMode(nextBusyMode);
 
     applyThemeMode(state.settings.themeMode);
+    applyBusySendMode(state.settings.busySendMode, false);
+    try { if (window.localStorage) window.localStorage.setItem(BUSY_SEND_MODE_KEY, state.settings.busySendMode); } catch (_) {}
     renderProfiles();
     updateShieldAndModelToolbarUi();
     host({ type: 'save_settings', settings: state.settings });
@@ -2551,20 +3572,32 @@
         case 'init_state':
           state.settings = msg.settings;
           applyThemeMode(state.settings && state.settings.themeMode);
+          applyBusySendMode((state.settings && state.settings.busySendMode) || getStoredBusySendMode(), false);
           if (msg.memoryState) state.memoryState = msg.memoryState;
           renderProfiles();
           if (msg.selection) { state.selection = msg.selection; renderSelectionChips(); }
           if (msg.activeConversation) hydrateConversation(msg.activeConversation);
-          else refreshSessionTabsAndUsage();
+          else { refreshSessionTabsAndUsage(); renderPromptQueueBar(); }
           if (msg.willAutoConnect) {
             state.connecting = true;
             updateConnectionUi({ autoLabel: '正在自动连接上次使用的 CLI 工具...' });
           }
           break;
 
+        case 'busy_send_mode_updated':
+          applyBusySendMode(msg.mode, false);
+          break;
+
+        case 'agent_skills_updated':
+          if (msg.profileId && msg.profileId !== state.settings?.activeProfileId) break;
+          skills = msg.skills || [];
+          if (completion?.menu.id === 'slashPopover') showCompletion();
+          break;
+
         case 'selection_snapshot':
           state.selection = msg.selection || { selections: [] };
           renderSelectionChips();
+          if (completion?.menu.id === 'mentionPopover') showCompletion();
           break;
 
         case 'conversation_loaded':
@@ -2599,6 +3632,7 @@
           break;
 
         case 'agent_connected':
+          commands = commands.filter(c => !c.sessionId || c.sessionId === msg.info?.sessionId);
           state.connecting = false;
           state.connected = true;
           if (msg.memoryState) state.memoryState = msg.memoryState;
@@ -2613,6 +3647,8 @@
           break;
 
         case 'agent_disconnected':
+          commands = [];
+          state.lastConnInfo = null;
           state.connecting = false;
           state.connected = false;
           setBusy(false, '未连接');
@@ -2628,16 +3664,28 @@
           renderPermissionRequest(msg.requestKey, msg.params);
           break;
 
-        case 'prompt_completed':
+        case 'prompt_completed': {
+          finishChoices();
           if (msg.usage) ingestNativeUsagePayload(msg.usage);
           if (msg.meta) ingestNativeUsagePayload(msg.meta);
-          setBusy(false, `完成 (${msg.stopReason || 'end_turn'})`);
+          const wasCancelled = !!msg.cancelled || String(msg.stopReason || '').toLowerCase() === 'cancelled';
+          settleTurn(wasCancelled);
+          scheduleSaveConversation(true);
+          break;
+        }
+
+        case 'prompt_cancelled':
+          finishChoices();
+          settleTurn(true);
           scheduleSaveConversation(true);
           break;
 
         case 'error':
           if (state.connecting) { state.connecting = false; state.connected = false; updateConnectionUi(); }
+          state.pendingInterrupt = null;
+          state.awaitingCancelForInterrupt = false;
           setBusy(false, '发生错误');
+          renderPromptQueueBar();
           appendSystemMessage(msg.message || '操作失败', true);
           scheduleSaveConversation(true);
           break;
@@ -2652,8 +3700,34 @@
           else showToast(`未在当前模型特征树中找到「${msg.query}」`);
           break;
 
+        case 'clipboard_image_files':
+          if (msg.paths.length) attachImages(msg.paths.map(path => ({ path, name: getFilenameFromPath(path) })));
+          else showToast('剪贴板中没有图片文件');
+          break;
         case 'local_image_loaded':
+          if (pendingPasteReads.has(msg.requestId)) {
+            const read = pendingPasteReads.get(msg.requestId);
+            pendingPasteReads.delete(msg.requestId);
+            if (msg.ok) read.resolve(msg.dataUrl);
+            else read.reject(new Error(msg.error));
+            break;
+          }
           handleLocalImageLoaded(msg);
+          break;
+
+        case 'web_title_resolved':
+          if (msg.url && msg.title) {
+            const match = webLinks.find(w => w.url === msg.url);
+            if (match) {
+              const cleanTitle = String(msg.title).replace(/\s+/g, ' ').trim();
+              if (cleanTitle) {
+                match.title = cleanTitle;
+                match.shortName = truncateWebLabel(cleanTitle, 26);
+                match.upgraded = true;
+                syncReferences();
+              }
+            }
+          }
           break;
 
         case 'open_local_file_result':

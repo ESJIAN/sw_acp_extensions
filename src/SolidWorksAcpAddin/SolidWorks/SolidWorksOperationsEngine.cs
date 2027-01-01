@@ -186,8 +186,19 @@ namespace SolidWorksAcpAddin.SolidWorks
                         case "assembly_explode":
                             return AssemblyModule.ExplodeView(RequireActiveDoc(), safeArgs);
                         case "check_interference":
-                        case "interference":
                             return ExecuteCheckInterference(safeArgs);
+                        case "interference":
+                            return VerificationModule.Interference(RequireActiveDoc(), safeArgs);
+                        case "verify":
+                            return VerificationModule.Verify(RequireActiveDoc(), safeArgs);
+                        case "clearance":
+                            return VerificationModule.Clearance(RequireActiveDoc(), safeArgs);
+                        case "snapshot":
+                            return VerificationModule.Snapshot(RequireActiveDoc(), safeArgs);
+                        case "diff":
+                            return VerificationModule.Diff(RequireActiveDoc(), safeArgs);
+                        case "preview_grid":
+                            return VerificationModule.PreviewGrid(RequireActiveDoc(), safeArgs);
                         case "export_bom":
                         case "get_bom":
                             return ExecuteExportBom(safeArgs);
@@ -311,6 +322,7 @@ namespace SolidWorksAcpAddin.SolidWorks
                 ["sheet_metal"] = new[] { "sheet_metal_base", "sheet_metal_flatten" },
                 ["params_configs_material"] = new[] { "list_dimensions", "set_dimension", "equations", "configurations", "material", "custom_properties" },
                 ["assembly"] = new[] { "assembly_components", "assembly_insert_component", "assembly_component_op", "assembly_add_mate", "assembly_explode", "check_interference", "export_bom" },
+                ["closed_loop_verify"] = new[] { "verify", "interference", "clearance", "snapshot", "diff", "preview-grid" },
                 ["drawing_2d"] = new[] { "create_drawing", "drawing_sheets", "drawing_add_view", "drawing_annotate" },
                 ["export_evaluate"] = new[] { "export_2d", "export_pdf", "export_3d", "batch_export_assembly", "mass_properties" },
                 ["cae_simulation_motion"] = new[] { "cae_study", "cae_material", "cae_restraint", "cae_load", "cae_contact", "cae_mesh", "cae_solve", "cae_results", "cae_motion" },
@@ -809,8 +821,8 @@ namespace SolidWorksAcpAddin.SolidWorks
                     string cfg = Safe(() => comp.ReferencedConfiguration, "Default");
                     var cDoc = Safe(() => comp.GetModelDoc2() as IModelDoc2, null);
 
-                    // Skip sub-assembly container rows when flattening parts-only BOM unless topLevelOnly is requested
-                    if (!topLevelOnly && cDoc != null && cDoc.GetType() == (int)swDocumentTypes_e.swDocASSEMBLY)
+                    int modelType = cDoc != null ? cDoc.GetType() : (int)swDocumentTypes_e.swDocPART;
+                    if (!topLevelOnly && modelType == (int)swDocumentTypes_e.swDocASSEMBLY)
                     {
                         continue;
                     }
@@ -825,7 +837,7 @@ namespace SolidWorksAcpAddin.SolidWorks
                         acc = new BomAccumulator
                         {
                             PartName = partName,
-                            DocType = cDoc != null ? DocTypeName(cDoc.GetType()) : "Part",
+                            DocType = DocTypeName(modelType),
                             Configuration = cfg,
                             FilePath = path,
                             Quantity = 0

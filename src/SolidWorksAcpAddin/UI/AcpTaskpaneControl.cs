@@ -34,6 +34,7 @@ namespace SolidWorksAcpAddin.UI
         private bool _webViewInitStarted;
         private bool _uiReady;
         private volatile bool _isPromptRunning;
+        private int _skillScanVersion;
         private string _lastObservedDocScopeKey = "";
 
         protected override Size DefaultSize => new Size(380, 760);
@@ -179,7 +180,7 @@ namespace SolidWorksAcpAddin.UI
                 _selectionDebounceTimer.Stop();
                 if (_settings != null && _settings.autoSyncSelection)
                 {
-                    PushSelectionSnapshotToUi();
+                    PushSelectionSnapshotToUi(automatic: true);
                 }
             };
 
@@ -334,14 +335,14 @@ namespace SolidWorksAcpAddin.UI
                 return;
             }
 
-            PushSelectionSnapshotToUi();
+            PushSelectionSnapshotToUi(automatic: true);
 
             if (!_uiReady || _isPromptRunning || _settings == null || !_settings.autoSwitchSessionByPart)
             {
                 return;
             }
 
-            var snap = _selectionExtractor?.CaptureCurrentSelection(1);
+            var snap = _selectionExtractor?.CaptureDocumentIdentity();
             if (snap == null) return;
 
             string newScopeKey = !string.IsNullOrWhiteSpace(snap.documentPath)
@@ -489,7 +490,7 @@ namespace SolidWorksAcpAddin.UI
                 case "ui_ready":
                 {
                     _uiReady = true;
-                    var initialSelection = _selectionExtractor?.CaptureCurrentSelection() ?? new SelectionContextSnapshot();
+                    var initialSelection = _selectionExtractor?.CaptureAutomaticSelection() ?? new SelectionContextSnapshot();
                     if (_settings.autoConnectLastCli)
                     {
                         _settings.activeProfileId = _settings.GetPreferredAutoConnectProfileId();
@@ -523,6 +524,7 @@ namespace SolidWorksAcpAddin.UI
                         ["willAutoConnect"] = _settings.autoConnectLastCli
                     });
 
+                    _ = RefreshSkillsAsync(cwd);
                     if (_settings.autoConnectLastCli)
                     {
                         string preferredSid = JsonHelper.GetString(activeConv, "acpSessionId", null);
@@ -546,6 +548,7 @@ namespace SolidWorksAcpAddin.UI
                         string prevModel = _settings.preferredModelValue;
                         string prevThought = _settings.preferredThoughtLevel;
                         string prevMode = _settings.preferredModeId;
+                        string prevBusySendMode = _settings.busySendMode;
                         bool prevShowNums = _settings.showTabNumbers;
 
                         _settings = AddinSettings.FromDictionary(rawSettings);
@@ -554,14 +557,20 @@ namespace SolidWorksAcpAddin.UI
                         if (string.IsNullOrEmpty(_settings.preferredModelValue)) _settings.preferredModelValue = prevModel;
                         if (string.IsNullOrEmpty(_settings.preferredThoughtLevel)) _settings.preferredThoughtLevel = prevThought;
                         if (string.IsNullOrEmpty(_settings.preferredModeId)) _settings.preferredModeId = prevMode;
+                        if (!rawSettings.ContainsKey("busySendMode")) _settings.busySendMode = AddinSettings.NormalizeBusySendMode(prevBusySendMode);
                         if (!rawSettings.ContainsKey("showTabNumbers")) _settings.showTabNumbers = prevShowNums;
 
                         _acpSession.SetAutoApprovePermissions(_settings.autoApprovePermissions);
                         ApplyHostContainerTheme(_settings.themeMode);
                         _settings.Save();
+                        _ = RefreshSkillsAsync();
                     }
                     break;
                 }
+
+                case "request_agent_skills":
+                    _ = RefreshSkillsAsync(forceRefresh: true);
+                    break;
 
                 case "capture_selection":
                 {
@@ -641,7 +650,7 @@ namespace SolidWorksAcpAddin.UI
                 case "new_conversation":
                 {
                     string groupId = JsonHelper.GetString(msg, "groupId", "");
-                    var curSel = _selectionExtractor?.CaptureCurrentSelection();
+                    var curSel = _selectionExtractor?.CaptureDocumentIdentity();
                     string explicitDocTitle = JsonHelper.GetString(msg, "documentTitle", null);
                     string explicitDocPath = JsonHelper.GetString(msg, "documentPath", null);
                     string docTitle = !string.IsNullOrWhiteSpace(explicitDocTitle) ? explicitDocTitle : (curSel?.documentTitle ?? "");
@@ -721,7 +730,8 @@ namespace SolidWorksAcpAddin.UI
                     var convDict = JsonHelper.GetDict(msg, "conversation");
                     if (convDict != null)
                     {
-                        var curSel = _selectionExtractor?.CaptureCurrentSelection();
+                        var curSel = string.IsNullOrWhiteSpace(JsonHelper.GetString(convDict, "documentTitle", ""))
+                            ? _selectionExtractor?.CaptureDocumentIdentity() : null;
                         if (curSel != null && !string.IsNullOrWhiteSpace(curSel.documentTitle) &&
                             string.IsNullOrWhiteSpace(JsonHelper.GetString(convDict, "documentTitle", "")))
                         {
@@ -813,7 +823,7 @@ namespace SolidWorksAcpAddin.UI
                         : null;
                     string assignConvId = JsonHelper.GetString(msg, "assignConversationId", null);
 
-                    var curSel = _selectionExtractor?.CaptureCurrentSelection();
+                    var curSel = _selectionExtractor?.CaptureDocumentIdentity();
                     string docTitle = JsonHelper.GetString(msg, "documentTitle", null) ?? (curSel?.documentTitle ?? "");
                     string docPath = JsonHelper.GetString(msg, "documentPath", null) ?? (curSel?.documentPath ?? "");
 
@@ -855,13 +865,42 @@ namespace SolidWorksAcpAddin.UI
                     string convId = JsonHelper.GetString(msg, "conversationId", _settings.activeConversationId);
                     var selDict = JsonHelper.GetDict(msg, "selection");
                     var snapshot = ParseSelectionFromUi(selDict);
-                    _ = RunPromptTurnAsync(text, snapshot, convId);
+                    _ = RunPromptTurnAsync(text, snapshot, convId,
+                        JsonHelper.GetList(msg, "mentionedItems"), JsonHelper.GetList(msg, "skillReferences"),
+                        JsonHelper.GetList(msg, "webLinks"), JsonHelper.GetList(msg, "images"));
+                    break;
+                }
+
+                case "set_busy_send_mode":
+                {
+                    string mode = AddinSettings.NormalizeBusySendMode(JsonHelper.GetString(msg, "mode", "queue"));
+                    _settings.busySendMode = mode;
+                    _settings.Save();
+                    PostToUi(new Dictionary<string, object>
+                    {
+                        ["type"] = "busy_send_mode_updated",
+                        ["mode"] = mode
+                    });
                     break;
                 }
 
                 case "cancel_turn":
+                case "cancel_prompt":
                 {
-                    _acpSession.CancelCurrentTurn();
+                    if (_isPromptRunning && _acpSession.IsConnected)
+                    {
+                        _acpSession.CancelCurrentTurn();
+                    }
+                    else
+                    {
+                        PostToUi(new Dictionary<string, object>
+                        {
+                            ["type"] = "prompt_cancelled",
+                            ["cancelled"] = true,
+                            ["busy"] = false,
+                            ["stopReason"] = "cancelled"
+                        });
+                    }
                     break;
                 }
 
@@ -965,6 +1004,23 @@ namespace SolidWorksAcpAddin.UI
                     break;
                 }
 
+                case "read_clipboard_image":
+                {
+                    // Some WebView2 versions omit Explorer CF_HDROP files on paste.
+                    var paths = new List<string>();
+                    try
+                    {
+                        foreach (string path in Clipboard.GetFileDropList())
+                        {
+                            if (AllowedImageMimeTypes.TryGetValue(Path.GetExtension(path), out string mime)
+                                && mime != "image/svg+xml") paths.Add(path);
+                            if (paths.Count >= 6) break;
+                        }
+                    }
+                    catch (ExternalException) { /* Clipboard temporarily unavailable. */ }
+                    PostToUi(new Dictionary<string, object> { ["type"] = "clipboard_image_files", ["paths"] = paths });
+                    break;
+                }
                 case "load_local_image":
                 {
                     string requestId = JsonHelper.GetString(msg, "requestId", "");
@@ -980,7 +1036,126 @@ namespace SolidWorksAcpAddin.UI
                     HandleOpenLocalFile(rawPath, revealInExplorer);
                     break;
                 }
+
+                case "open_url":
+                {
+                    string rawUrl = JsonHelper.GetString(msg, "url", "");
+                    HandleOpenUrl(rawUrl);
+                    break;
+                }
+
+                case "resolve_web_title":
+                {
+                    string rawUrl = JsonHelper.GetString(msg, "url", "");
+                    _ = ResolveWebTitleAsync(rawUrl);
+                    break;
+                }
             }
+        }
+
+        private static readonly System.Net.Http.HttpClient _webTitleClient = CreateWebTitleClient();
+        private static readonly System.Text.RegularExpressions.Regex _htmlTitleRegex =
+            new System.Text.RegularExpressions.Regex(
+                @"<title[^>]*>(.*?)</title>",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+                System.Text.RegularExpressions.RegexOptions.Singleline |
+                System.Text.RegularExpressions.RegexOptions.Compiled);
+        private const int MaxWebTitleBytes = 65536;
+
+        private static System.Net.Http.HttpClient CreateWebTitleClient()
+        {
+            var client = new System.Net.Http.HttpClient
+            {
+                Timeout = TimeSpan.FromMilliseconds(2500)
+            };
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "SolidWorksAcpAddin/1.0.6.0");
+            return client;
+        }
+
+        private static bool TryValidateHttpUrl(string rawUrl, out Uri uri)
+        {
+            uri = null;
+            if (string.IsNullOrWhiteSpace(rawUrl)) return false;
+            if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out Uri parsed)) return false;
+            if (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) return false;
+            uri = parsed;
+            return true;
+        }
+
+        private void HandleOpenUrl(string rawUrl)
+        {
+            if (!TryValidateHttpUrl(rawUrl, out Uri uri)) return;
+            try
+            {
+                Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+            }
+            catch
+            {
+                // Ignore browser launch errors silently to avoid disrupting the taskpane.
+            }
+        }
+
+        private Task ResolveWebTitleAsync(string rawUrl)
+        {
+            if (!TryValidateHttpUrl(rawUrl, out Uri uri)) return Task.CompletedTask;
+            string originalUrl = rawUrl.Trim();
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    using (var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri))
+                    using (var resp = await _webTitleClient.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
+                    {
+                        if (!resp.IsSuccessStatusCode) return;
+                        string mediaType = resp.Content.Headers.ContentType?.MediaType ?? "";
+                        if (!string.IsNullOrEmpty(mediaType) &&
+                            !mediaType.Equals("text/html", StringComparison.OrdinalIgnoreCase) &&
+                            !mediaType.Equals("application/xhtml+xml", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return;
+                        }
+
+                        var buffer = new byte[MaxWebTitleBytes];
+                        int totalRead = 0;
+                        using (var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                        {
+                            while (totalRead < MaxWebTitleBytes)
+                            {
+                                int read = await stream.ReadAsync(buffer, totalRead, MaxWebTitleBytes - totalRead).ConfigureAwait(false);
+                                if (read <= 0) break;
+                                totalRead += read;
+                            }
+                        }
+
+                        if (totalRead <= 0) return;
+                        System.Text.Encoding enc = System.Text.Encoding.UTF8;
+                        string charset = resp.Content.Headers.ContentType?.CharSet;
+                        if (!string.IsNullOrWhiteSpace(charset))
+                        {
+                            try { enc = System.Text.Encoding.GetEncoding(charset.Trim('"', '\'')); } catch { enc = System.Text.Encoding.UTF8; }
+                        }
+
+                        string html = enc.GetString(buffer, 0, totalRead);
+                        var m = _htmlTitleRegex.Match(html);
+                        if (!m.Success) return;
+
+                        string title = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value);
+                        title = System.Text.RegularExpressions.Regex.Replace(title ?? "", @"\s+", " ").Trim();
+                        if (string.IsNullOrEmpty(title) || IsDisposed) return;
+
+                        PostToUi(new Dictionary<string, object>
+                        {
+                            ["type"] = "web_title_resolved",
+                            ["url"] = originalUrl,
+                            ["title"] = title
+                        });
+                    }
+                }
+                catch
+                {
+                    // Offline or slow URL: silently keep offline URL abbreviation.
+                }
+            });
         }
 
         private const long MaxLocalImageBytes = 20L * 1024L * 1024L;
@@ -1004,10 +1179,17 @@ namespace SolidWorksAcpAddin.UI
                 ".wsf", ".wsh", ".msi", ".msp", ".scr", ".com", ".pif", ".reg", ".hta"
             };
 
-        private static string NormalizeLocalPath(string rawPath)
+        private string NormalizeLocalPath(string rawPath)
         {
             if (string.IsNullOrWhiteSpace(rawPath)) return "";
             string s = rawPath.Trim();
+            if (s.StartsWith("attachments/", StringComparison.Ordinal))
+            {
+                string name = s.Substring("attachments/".Length);
+                if (Path.GetFileName(name) != name || !Guid.TryParseExact(Path.GetFileNameWithoutExtension(name), "N", out _))
+                    return "";
+                return Path.Combine(_memoryStore.AttachmentDirectory, name);
+            }
             if (s.StartsWith("<") && s.EndsWith(">") && s.Length > 2)
             {
                 s = s.Substring(1, s.Length - 2).Trim();
@@ -1247,6 +1429,24 @@ namespace SolidWorksAcpAddin.UI
             }
         }
 
+        private async Task RefreshSkillsAsync(string cwd = null, bool forceRefresh = false)
+        {
+            int version = System.Threading.Interlocked.Increment(ref _skillScanVersion);
+            var profile = _settings.GetActiveProfile();
+            if (profile == null) return;
+            if (cwd == null) cwd = !string.IsNullOrWhiteSpace(_settings.workingDirectory)
+                ? _settings.workingDirectory : _selectionExtractor?.GetActiveDocumentDirectory();
+            string agent = $"{profile.command} {profile.args} {profile.name}";
+            if (_settings.lastConnectedProfileId == profile.id) agent += " " + _acpSession.AgentName;
+            var skills = await Task.Run(() => SkillDiscoveryService.DiscoverCached(agent,
+                AcpClientSession.ResolveWorkingDirectory(cwd), forceRefresh)).ConfigureAwait(false);
+            if (version != System.Threading.Volatile.Read(ref _skillScanVersion) || IsDisposed) return;
+            PostToUi(new Dictionary<string, object>
+            {
+                ["type"] = "agent_skills_updated", ["profileId"] = profile.id, ["skills"] = skills
+            });
+        }
+
         private async Task ConnectOrSwitchAgentSessionAsync(
             string profileId,
             string preferredAcpSessionId,
@@ -1348,6 +1548,7 @@ namespace SolidWorksAcpAddin.UI
                     ["isAutoConnect"] = isAutoConnect,
                     ["memoryState"] = _memoryStore.GetStateSummary()
                 });
+                _ = RefreshSkillsAsync(cwd ?? "");
             }
             catch (Exception ex)
             {
@@ -1368,7 +1569,7 @@ namespace SolidWorksAcpAddin.UI
 
         private void ActivateFallbackConversationAfterCloseOrDelete()
         {
-            var curSel = _selectionExtractor?.CaptureCurrentSelection();
+            var curSel = _selectionExtractor?.CaptureDocumentIdentity();
             string docTitle = curSel?.documentTitle ?? "";
             string docPath = curSel?.documentPath ?? "";
             string cwd = !string.IsNullOrWhiteSpace(_settings.workingDirectory)
@@ -1419,25 +1620,44 @@ namespace SolidWorksAcpAddin.UI
             }
         }
 
-        private async Task RunPromptTurnAsync(string text, SelectionContextSnapshot selectionSnapshot, string conversationId)
+        private async Task RunPromptTurnAsync(string text, SelectionContextSnapshot selectionSnapshot,
+            string conversationId, List<object> mentions, List<object> skills,
+            List<object> webLinks = null, List<object> images = null)
         {
             _isPromptRunning = true;
             try
             {
                 string priorHistoryReplay = _memoryStore.BuildConversationReplayContext(conversationId);
 
-                var res = await Task.Run(() => _acpSession.SendPromptAsync(
-                    text,
-                    selectionSnapshot,
-                    priorHistoryReplay)).ConfigureAwait(false);
+                var res = await Task.Run(() =>
+                {
+                    var attachments = PromptImage.SaveAll(images, _memoryStore.AttachmentDirectory);
+                    return _acpSession.SendPromptAsync(text, selectionSnapshot, priorHistoryReplay,
+                        mentions: mentions, skills: skills, webLinks: webLinks, images: attachments);
+                }).ConfigureAwait(false);
 
                 string stopReason = JsonHelper.GetString(res, "stopReason", "end_turn");
+                bool isCancelled = string.Equals(stopReason, "cancelled", StringComparison.OrdinalIgnoreCase)
+                                   || _acpSession.LastTurnWasCancelled;
+                if (isCancelled) stopReason = "cancelled";
                 PostToUi(new Dictionary<string, object>
                 {
-                    ["type"] = "prompt_completed",
+                    ["type"] = isCancelled ? "prompt_cancelled" : "prompt_completed",
                     ["stopReason"] = stopReason,
+                    ["cancelled"] = isCancelled,
+                    ["busy"] = false,
                     ["usage"] = JsonHelper.GetDict(res, "usage"),
                     ["meta"] = JsonHelper.GetDict(res, "_meta")
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                PostToUi(new Dictionary<string, object>
+                {
+                    ["type"] = "prompt_cancelled",
+                    ["stopReason"] = "cancelled",
+                    ["cancelled"] = true,
+                    ["busy"] = false
                 });
             }
             catch (Exception ex)
@@ -1535,10 +1755,10 @@ namespace SolidWorksAcpAddin.UI
             return snap;
         }
 
-        private void PushSelectionSnapshotToUi()
+        private void PushSelectionSnapshotToUi(bool automatic = false)
         {
             if (!_uiReady || _selectionExtractor == null) return;
-            var snap = _selectionExtractor.CaptureCurrentSelection();
+            var snap = automatic ? _selectionExtractor.CaptureAutomaticSelection() : _selectionExtractor.CaptureCurrentSelection();
             PostToUi(new Dictionary<string, object>
             {
                 ["type"] = "selection_snapshot",

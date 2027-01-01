@@ -2,7 +2,8 @@
 param(
     [string]$SolidWorksRedistDir = "D:\Mechanicals\SolidworksCrop\SOLIDWORKS (2)\api\redist",
     [string]$SolidWorksPdmDir = "D:\Mechanicals\SolidworksCrop\SOLIDWORKS PDM",
-    [string]$OutputSubDir = "bin\Release"
+    [string]$OutputSubDir = "bin\Release",
+    [switch]$SkipSkillSync
 )
 
 $ErrorActionPreference = "Stop"
@@ -85,7 +86,9 @@ $Sources = @(
     (Join-Path $SrcDir "Config\AddinSettings.cs"),
     (Join-Path $SrcDir "Config\SessionMemoryStore.cs"),
     (Join-Path $SrcDir "Acp\JsonHelper.cs"),
+    (Join-Path $SrcDir "Acp\UsageTelemetryLogger.cs"),
     (Join-Path $SrcDir "Acp\AcpModels.cs"),
+    (Join-Path $SrcDir "Acp\SkillDiscoveryService.cs"),
     (Join-Path $SrcDir "Acp\AcpClientSession.cs"),
     (Join-Path $SrcDir "SolidWorks\SelectionContextExtractor.cs"),
     (Join-Path $SrcDir "SolidWorks\SolidWorksOperationsEngine.cs"),
@@ -100,6 +103,7 @@ $Sources = @(
     (Join-Path $SrcDir "SolidWorks\Modules\DrawingModule.cs"),
     (Join-Path $SrcDir "SolidWorks\Modules\CaeSimulationModule.cs"),
     (Join-Path $SrcDir "SolidWorks\Modules\PdmVaultModule.cs"),
+    (Join-Path $SrcDir "SolidWorks\Modules\VerificationModule.cs"),
     (Join-Path $SrcDir "UI\AcpTaskpaneControl.cs"),
     (Join-Path $SrcDir "UI\SidebarHtml.cs")
 )
@@ -159,6 +163,8 @@ $AssembledHtml = $HtmlShell.Replace("/* __ACP_TOKENS_CSS__ */", $TokensCss)
 $AssembledHtml = $AssembledHtml.Replace("/* __ACP_STYLES_CSS__ */", $StylesCss)
 $AssembledHtml = $AssembledHtml.Replace("/* __ACP_ICONS_JS__ */", $IconsJs)
 $AssembledHtml = $AssembledHtml.Replace("/* __ACP_MARKDOWN_JS__ */", $MarkdownJs)
+$ChoicesJs = [System.IO.File]::ReadAllText((Join-Path $WebSrcDir "choices.js"), [System.Text.Encoding]::UTF8)
+$AssembledHtml = $AssembledHtml.Replace("/* __ACP_CHOICES_JS__ */", $ChoicesJs)
 $AssembledHtml = $AssembledHtml.Replace("/* __ACP_APP_JS__ */", $AppJs)
 
 if ($AssembledHtml -match "__ACP_[A-Z_]+__") {
@@ -174,6 +180,7 @@ Invoke-Csc (@(
     "/resource:$BundledSidebarHtml,SolidWorksAcpAddin.UI.web.sidebar.html",
     "/r:$FxDir\System.dll",
     "/r:$FxDir\System.Core.dll",
+    "/r:$FxDir\System.Net.Http.dll",
     "/r:$FxDir\System.Drawing.dll",
     "/r:$FxDir\System.Windows.Forms.dll",
     "/r:$FxDir\System.Web.Extensions.dll",
@@ -205,12 +212,13 @@ Invoke-Csc @(
     "/r:$FxDir\System.Core.dll",
     "/r:$SwDll1", "/r:$SwDll2", "/r:$SwDll3", "/r:$SwDll4", "/r:$SwDll5", "/r:$PdmDll",
     "/r:$OutDll",
+    (Join-Path $RepoRoot "tools\CheckedMacro.cs"),
     (Join-Path $RepoRoot "tools\SwOpsCliProgram.cs")
 )
 
 # Sync sw-cli.exe + runtime DLLs into global skills directories
 $GlobalSkillRoot = Join-Path $env:USERPROFILE ".agents\skills\solidworks-acp-ops"
-if (Test-Path $GlobalSkillRoot) {
+if (-not $SkipSkillSync -and (Test-Path $GlobalSkillRoot)) {
     $SkillBin = Join-Path $GlobalSkillRoot "scripts\bin"
     New-Item -ItemType Directory -Force -Path $SkillBin | Out-Null
     foreach ($syncFile in @($SwCliExe, $OutDll, $SwDll1, $SwDll2, $SwDll3, $SwDll4, $SwDll5, $PdmDll)) {
@@ -245,6 +253,13 @@ Invoke-Csc @(
     "/r:$FxDir\System.Core.dll",
     "/r:$OutDll",
     (Join-Path $RepoRoot "tests\AcpVerificationRunner.cs")
+)
+
+Invoke-Csc @(
+    "/nologo", "/codepage:65001", "/utf8output", "/target:exe", "/platform:x64", "/optimize+",
+    "/out:$OutDir\CheckedMacroSmoke.exe", "/r:$OutDll",
+    (Join-Path $RepoRoot "tools\CheckedMacro.cs"),
+    (Join-Path $RepoRoot "tests\CheckedMacroSmoke.cs")
 )
 
 Write-Host "`n构建完成！产出目录: $OutDir" -ForegroundColor Green

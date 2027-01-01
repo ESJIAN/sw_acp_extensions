@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Text;
@@ -71,26 +72,37 @@ namespace SolidWorksAcpAddin.SolidWorks
             using (var reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, true))
             using (var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true, NewLine = "\n" })
             {
+                string reqLine = null, action = "", failure = null;
+                var timer = new Stopwatch();
                 try
                 {
-                    string reqLine = await reader.ReadLineAsync().ConfigureAwait(false);
+                    reqLine = await reader.ReadLineAsync().ConfigureAwait(false);
                     if (string.IsNullOrWhiteSpace(reqLine)) return;
+                    timer.Start();
 
                     var req = JsonHelper.DeserializeObject(reqLine);
-                    string action = JsonHelper.GetString(req, "action", "");
+                    action = JsonHelper.GetString(req, "action", "");
                     var args = JsonHelper.GetDict(req, "args") ?? req;
 
                     var result = _engine.Execute(action, args);
+                    if (!JsonHelper.GetBool(result, "ok"))
+                        failure = JsonHelper.GetString(result, "error", "Operation failed");
                     await writer.WriteLineAsync(JsonHelper.Serialize(result)).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
+                    failure = ex.Message;
                     var err = new Dictionary<string, object>
                     {
                         ["ok"] = false,
                         ["error"] = ex.Message
                     };
                     try { await writer.WriteLineAsync(JsonHelper.Serialize(err)).ConfigureAwait(false); } catch { }
+                }
+                finally
+                {
+                    if (timer.IsRunning)
+                        UsageTelemetryLogger.Pipe(action, reqLine, failure, timer.ElapsedMilliseconds);
                 }
             }
         }

@@ -3,6 +3,41 @@ using System.Collections.Generic;
 
 namespace SolidWorksAcpAddin.Acp
 {
+    public sealed class PromptImage
+    {
+        public string MimeType { get; private set; }
+        public string Data { get; private set; }
+        public string LocalPath { get; private set; }
+
+        public static List<PromptImage> SaveAll(List<object> images, string directory)
+        {
+            var result = new List<PromptImage>();
+            if (images == null || images.Count == 0) return result;
+            if (images.Count > 6) throw new ArgumentException("每轮最多 6 张图片");
+            System.IO.Directory.CreateDirectory(directory);
+            foreach (var raw in images)
+            {
+                var entry = raw as IDictionary<string, object>;
+                string mime = JsonHelper.GetString(entry, "mimeType", "").ToLowerInvariant();
+                if (mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" &&
+                    mime != "image/gif" && mime != "image/bmp") throw new ArgumentException("不支持的图片格式");
+                string data = JsonHelper.GetString(entry, "data", "").Trim();
+                string prefix = "data:" + mime + ";base64,";
+                if (data.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) data = data.Substring(prefix.Length);
+                if (data.Length == 0 || data.Length > 4 * 1024 * 1024) throw new ArgumentException("图片为空或超过 3 MB");
+                var bytes = Convert.FromBase64String(data);
+                if (bytes.Length == 0) throw new ArgumentException("图片为空");
+                string id = JsonHelper.GetString(entry, "id", Guid.NewGuid().ToString("N"));
+                if (!Guid.TryParseExact(id, "N", out Guid key)) throw new ArgumentException("无效图片标识");
+                string path = System.IO.Path.Combine(directory, key.ToString("N") + "." + mime.Substring(6));
+                using (var file = new System.IO.FileStream(path, System.IO.FileMode.CreateNew))
+                    file.Write(bytes, 0, bytes.Length);
+                result.Add(new PromptImage { MimeType = mime, Data = data, LocalPath = path });
+            }
+            return result;
+        }
+    }
+
     public class SelectionContextSnapshot
     {
         public string capturedAt { get; set; }
@@ -111,6 +146,21 @@ namespace SolidWorksAcpAddin.Acp
 
     public static class AcpPromptBuilder
     {
+        public static void AppendImages(List<Dictionary<string, object>> blocks, List<PromptImage> images, bool native)
+        {
+            if (images == null || images.Count == 0) return;
+            var instruction = blocks[blocks.Count - 1];
+            foreach (var image in images)
+            {
+                if (native)
+                    blocks.Add(new Dictionary<string, object>
+                    {
+                        ["type"] = "image", ["mimeType"] = image.MimeType, ["data"] = image.Data
+                    });
+                else instruction["text"] += "\n[附图路径: " + image.LocalPath + "]";
+            }
+        }
+
         /// <summary>
         /// Builds the ACP `session/prompt` content block array.
         /// When the connected ACP agent advertises `promptCapabilities.embeddedContext == true`,
@@ -123,7 +173,8 @@ namespace SolidWorksAcpAddin.Acp
             string userText,
             SelectionContextSnapshot selectionContext,
             bool agentSupportsEmbeddedContext,
-            string priorHistoryContext = null)
+            string priorHistoryContext = null, List<object> mentions = null, List<object> skills = null,
+            List<object> webLinks = null)
         {
             var blocks = new List<Dictionary<string, object>>();
             bool hasSelection = selectionContext != null && selectionContext.items != null && selectionContext.items.Count > 0;
@@ -140,6 +191,32 @@ namespace SolidWorksAcpAddin.Acp
             if (!string.IsNullOrWhiteSpace(priorHistoryContext))
             {
                 historyPrefix = "\n[历史会话上下文衔接：以下是本会话先前的历史问答摘要，请保持上下文连贯继续响应]\n" + priorHistoryContext.Trim() + "\n";
+            }
+
+            if (skills != null && skills.Count > 0)
+                hostOpsDirective += "\n请读取并遵循用户指定的 SKILL.md：\n<agent_skills>\n" +
+                    JsonHelper.Serialize(skills) + "\n</agent_skills>\n";
+            if (webLinks != null && webLinks.Count > 0)
+                hostOpsDirective += "\n用户附加的网页链接（含缩写名称与完整原始 URL，访问或检索时请以完整 url 为准）：\n<web_links>\n" +
+                    JsonHelper.Serialize(webLinks) + "\n</web_links>\n";
+            if (mentions != null && mentions.Count > 0)
+            {
+                string json = JsonHelper.Serialize(mentions);
+                hostOpsDirective += "\n用户明确引用的 SolidWorks 对象（尺寸请优先直接读取，长度单位 mm）：\n";
+                if (agentSupportsEmbeddedContext)
+                {
+                    blocks.Add(new Dictionary<string, object>
+                    {
+                        ["type"] = "resource",
+                        ["resource"] = new Dictionary<string, object>
+                        {
+                            ["uri"] = "solidworks://mentions/current",
+                            ["mimeType"] = "application/json", ["text"] = json
+                        }
+                    });
+                    hostOpsDirective += "solidworks://mentions/current\n";
+                }
+                else hostOpsDirective += "<solidworks_mentions>\n" + json + "\n</solidworks_mentions>\n";
             }
 
             if (hasSelection)
